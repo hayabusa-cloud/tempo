@@ -80,23 +80,41 @@ func (l loan) Step(e event) loan {
 	return l
 }
 
+// The request can finish while the operation still holds a borrowed buffer.
 func ExampleBoth() {
-	r := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
-	r = r.Step(cancel)
-	r = r.Step(complete)
-	o := r.Observe()
+	state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+	state = state.Step(cancel)
+	state = state.Step(complete)
+	o := state.Observe()
 	fmt.Println(o.Left.Complete, o.Right.Returned)
 
-	// Target settlement permits returning the physical loan independently.
-	r = r.Step(settle)
-	r = r.Step(returnLoan)
-	o = r.Observe()
+	// Once the operation settles, the owner can return the buffer.
+	state = state.Step(settle)
+	state = state.Step(returnLoan)
+	o = state.Observe()
 	fmt.Println(o.Left.Complete, o.Right.Returned)
 	// Output:
 	// true false
 	// true true
 }
 
+// Step leaves its receiver unchanged. Try the same return before and after
+// settlement without returning a real buffer on either path.
+func ExampleProduct_Step() {
+	state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+	done := state.Step(cancel).Step(complete)
+	settled := done.Step(settle)
+
+	early := done.Step(returnLoan).Observe().Right
+	late := settled.Step(returnLoan).Observe().Right
+	fmt.Println(early.Rejected, early.Returned)
+	fmt.Println(late.Rejected, late.Returned)
+	// Output:
+	// true false
+	// false true
+}
+
+// Parts lets a loop step each concrete state over the same events.
 func ExampleProduct_Parts() {
 	r := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
 	app, resource := r.Parts()

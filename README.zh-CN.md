@@ -7,9 +7,71 @@
 
 [English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`tempo` 描述每个事件发生后尚待履行的时序契约。它在一个无依赖的 Go 包中提供纯状态转换及其组合。
+`tempo` 用于在 Go 中描述时序契约。
 
-包的导入路径为 `code.hybscloud.com/tempo`。
+## 概览
+
+当应用报告请求已完成时，底层 I/O 操作可能还在使用借来的缓冲区。借用方要等到操作不再使用缓冲区，才能安全地归还它。
+
+在[缓冲区示例](#请求完成与缓冲区归还)中，请求和缓冲区的借用各有自己的*残余状态*（residual）。它是一个 Go 值，记录每个事件发生后，契约中还有哪些要求尚未满足。
+
+用 `Both` 把两个残余状态组合起来，只需调用一次 `Step`，就能让两者处理同一个事件并得到新的组合状态。随后调用 `Observe`，即可分别查看两个结果。
+
+## 安装
+
+`tempo` 需要 Go 1.27 或更高版本，没有外部依赖。
+
+```sh
+go get code.hybscloud.com/tempo
+```
+
+## 请求完成与缓冲区归还
+
+在 [`ExampleBoth`](example_test.go) 中，`request` 跟踪应用层请求，`loan` 跟踪缓冲区的借用情况。第一个事件 `cancel` 记录了取消请求。下一个事件 `complete` 表示应用层请求已完成，此时缓冲区仍未归还。
+
+```go
+state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+state = state.Step(cancel)
+state = state.Step(complete)
+o := state.Observe()
+fmt.Println(o.Left.Complete, o.Right.Returned) // true false
+
+state = state.Step(settle)
+state = state.Step(returnLoan)
+o = state.Observe()
+fmt.Println(o.Left.Complete, o.Right.Returned) // true true
+```
+
+`settle` 表示 I/O 操作已停止使用缓冲区。借用方现在可以归还缓冲区，再用 `returnLoan` 记录这次归还。其间，请求一直处于完成状态。`Step` 本身不会释放实际的缓冲区。
+
+### 状态中需要保留的信息
+
+比较 `settle` 发生前的状态 `done` 和发生后的状态 `settled`。两者的 `Complete` 都是 `true`，`Returned` 都是 `false`。由于 `Step` 不改变接收者，`ExampleProduct_Step` 可以分别从这两个状态出发，尝试同一个 `returnLoan` 事件。
+
+```go
+state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+done := state.Step(cancel).Step(complete)
+settled := done.Step(settle)
+
+early := done.Step(returnLoan).Observe().Right
+late := settled.Step(returnLoan).Observe().Right
+fmt.Println(early.Rejected, early.Returned) // true false
+fmt.Println(late.Rejected, late.Returned)   // false true
+```
+
+只有后一个状态接受归还。因此，即使应用只显示 `Complete` 和 `Returned`，`loan` 仍需保留 `Settled`。
+
+一般而言，两段历史如果[在当前以及任意后续事件序列之后](docs/semantics.md#histories-and-canonical-state)都给出相同的观察结果，就可以用同一个状态表示。比较时也要考虑被拒绝的尝试。
+
+在仓库根目录运行这两个示例。
+
+```sh
+GOWORK=off go test -run '^Example(Both|Product_Step)$' -v .
+```
+
+## 定义残余状态
+
+`request` 和 `loan` 都实现了 [`Residual`](residual.go) 接口。要定义自己的残余状态，先为状态 `R`、事件 `E` 和观察结果 `O` 选择具体类型。状态必须能安全复制。
 
 ```go
 type Residual[R Residual[R, E, O], E, O any] interface {
@@ -18,62 +80,43 @@ type Residual[R Residual[R, E, O], E, O any] interface {
 }
 ```
 
-为状态、事件和观察结果使用具体类型。通过 `Both` 组合相互独立的契约：
+契约规定初始状态、零值的含义以及无效事件的处理方式，也决定哪些事件可以接受、截止时间如何生效以及契约何时终止。
 
-```go
-state := tempo.Both(requestContract, loanContract)
-state = state.Step(event)
-observation := state.Observe()
-```
+`Step` 和 `Observe` 都必须是纯函数，对定义域内的所有输入都有确定的结果。两个方法都不能修改输入及通过输入可访问的数据。Go 无法强制保证这些性质。将时钟读数等外部信息通过事件传入，让结果只取决于输入。
 
-`observation.Left` 描述请求；`observation.Right` 描述其物理资源借用。请求完成并不意味着借用的资源已经归还。[可执行示例](example_test.go) 保留了这两种状态之间的区别。
-
-四个顶层导出标识符为 `Residual`、`Pair`、`Product` 和 `Both`。`Product.Parts` 返回各分量状态，供显式重建或经过验证的状态映射使用。
-
-时间和其他外部事实由事件提供。具体实现负责定义准入、拒绝、截止时间和终止行为。`tempo` 不执行 I/O、调度、取消或资源释放。
+在示例中，每个分量只需自身状态就能处理传入的事件，因此可以用 [`Both`](product.go) 将它们组合成一个 `Product`。调用 `Observe` 得到一个 `Pair`，其中 `Left` 和 `Right` 分别保存两个分量的观察结果。调用 `Parts` 可以取出两个分量的具体状态。如果某个转换需要同时读取两个状态，就将两者作为一个残余状态来建模。
 
 ## 集成
 
-在使用方包的事件与观察类型中复用技术栈现有类型。保留 `iox` 的结果语义、`kont` 的续延恢复所有权、`cove` 的上下文和 `sess` 的协议进展状态。`takt` 将完成通知与已提交的操作关联起来。原生 I/O 层负责判断何时可以释放其缓冲区和其他资源。核心不需要适配器包，也不依赖这些职责的所属包。
+以[借用缓冲区](agents/model-events.md)为例，何时可以安全归还缓冲区取决于 I/O 接口的约定。调用方负责将事件与操作匹配，并管理时钟、I/O、调度、取消和资源生命周期。复制残余状态不会转移所有权。
 
-相互独立的纯状态逐分量组合。涉及共享状态的交互需要单独定义联合转换。Go 类型无法强制保证纯性，复制残余状态也不会转移端点、续延或缓冲区的责任。
+[内存写入示例](https://github.com/hayabusa-cloud/takt/blob/v0.3.0/write_session_example_test.go)展示了调用方如何根据两个观察结果做出一个决定。`Both` 分别跟踪套接字是否可写、对端是否允许写入。在 `takt` 分派挂起的 `kont` 操作之前，`cove.CheckSuspension` 会检查这两个条件。
+
+写入方将 `"ping"` 的前两个字节 `"pi"` 写入缓冲区后收到 `iox.ErrWouldBlock`，于是保留挂起的计算和写入偏移量。套接字再次可写时，对端已撤销许可。写入方等到对端重新授权后才写入 `"ng"`。
+
+在协议中，也可以分别跟踪本地进度和对端的响应。[`sess` 发送成功](https://github.com/hayabusa-cloud/sess/blob/v0.2.1/README.md#send-and-receive)表示消息已入队。如果协议要求对端在处理完消息后发回确认，就把收到确认作为一个独立事件来记录。
 
 ## 验证
-
-需要 Go 1.27 或更新版本。运行包测试：
 
 ```sh
 GOWORK=off go test -timeout 120s -race ./...
 ```
 
-[CI 工作流](.github/workflows/ci.yml) 执行 Go、TLA+、Lean 证明和证书检查。覆盖率徽章衡量根目录运行时包的测试覆盖率。
-
-完整验证需要包含 `tools/check` 的仓库副本、Elan 以及其中已安装的 [Lean 4.35.x 工具链](proofs/lean-version)。运行 `./verify.sh` 执行全部四个阶段，也可以单独选择：
-
-| 命令 | 检查内容 |
-|------|----------|
-| `./verify.sh go` | 竞态测试、vet，以及通过 `tempo_verify` 将所有可达生命周期分量转换与 TLA+ 对照 |
-| `./verify.sh lean` | 残余状态定律、条件响应、弱公平服务、证书可靠性和传递公理依赖 |
-| `./verify.sh tla` | 有界请求生命周期模型和重复服务模型，包括重放反例的负向检查 |
-| `./verify.sh certificates` | 使用 Lean 检查成立的图性质声明，并拒绝损坏的证书 |
-
-验证工具不会安装任何软件。自包含的 [Lean 库](proofs/README.md) 没有外部依赖。[检查器](tools/check/README.md) 是独立的 Go 命令模块，仅使用标准库，支持文档中声明的有限 TLA+ 子集。不支持的构造和耗尽的检查限额均返回 `not_checked`。
-
-[模型](spec/README.md) 显式声明公平性假设；[语义文档](docs/semantics.md) 定义模型与 Go 的对应关系。内核证书证明编码后的图性质；源代码解释仍是通过测试和审查验证的边界。
+[仓库验证指南](docs/verification.md)介绍了 Go 测试、TLA+ 模型、Lean 证明和证书检查。覆盖率徽章显示根目录 Go 包的测试覆盖率。
 
 ## 开销
 
-核心存储具体值，不引入动态存储。分配和复制取决于各分量的实现。编译后的代码仍可能保留泛型调用；在作出开销结论之前，应将选定的实现与等价的直接代码进行比较。
+`Product` 直接保存各分量的具体状态，自身不引入动态存储。内存分配和复制开销取决于各分量的实现，编译后的代码中仍可能保留泛型调用。
 
-使用 `Parts` 和 `Both` 在热点循环中保留具体分量类型。[具体执行](docs/semantics.md#concrete-execution)说明了指针事件的逃逸，并提供嵌套组合、生命周期和指针事件的额外对比工作负载。
+在热点循环中，可以用 `Parts` 取出具体状态，直接调用各自的 `Step`，再用 `Both` 重建组合状态。保持事件顺序和所有观察时点不变。[具体执行](docs/semantics.md#concrete-execution)介绍了指针逃逸和其他基准测试。
 
-在自己的环境中测量提供的组合工作负载与直接工作负载：
+在相同条件下比较组合实现与直接实现。
 
 ```sh
 GOWORK=off GOMAXPROCS=1 go test -timeout 120s -run '^$' -bench '^Benchmark(Direct|Product)$' -benchmem -benchtime=100ms -count=10 -cpu=1 .
 ```
 
-[基准测试工作流](.github/workflows/benchmarks.yml) 运行这两个工作负载，要求每个工作负载产生十个完整样本，并在作业摘要和产物中发布环境信息及原始输出。徽章表示采集成功，不代表达到某个性能阈值。比较测量结果时，应使用等价的环境和编译器设置。
+[基准测试工作流](.github/workflows/benchmarks.yml)在任务摘要和构件中发布运行环境信息及每种工作负载的十个样本。徽章表示采集成功。工作流不设性能阈值。
 
 ## 许可证
 

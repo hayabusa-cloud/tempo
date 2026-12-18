@@ -1,11 +1,11 @@
 # tempo
 
-Pure, composable temporal contracts for Go.
+Use `tempo` with Go 1.27 or later when the next decision depends on earlier events. A [request can finish](README.md#request-completion-and-buffer-return) while an operation still holds a borrowed buffer.
 
-- Implement `Residual` with total, deterministic, pure `Observe` and `Step` methods. `Step` returns a successor without mutating existing state or aliases.
-- Supply external facts through events. Callers own clocks, I/O, scheduling, and resource lifetimes; residuals carry no execution or ownership authority.
-- Use `Both` to compose independent residuals over the same events; use `Parts` to access their concrete states.
-- Define valid initial states, zero-value meaning, and rejection behavior. Preserve distinctions needed by future events, including cancellation, completion, settlement, and resource return.
-- Measure allocation and dispatch costs in the actual caller.
+Implement [`Residual`](residual.go) on a concrete, copyable state. Keep locks, live resources and one-shot resumptions with their owner. Define valid initial states, the meaning of the zero value and the effect of invalid events. Keep `Step` and `Observe` total, deterministic and pure, including through aliases.
 
-The [semantics](docs/semantics.md) define the contract. [Lean proofs](proofs/README.md), [TLA+ models](spec/README.md), and the [finite checker](tools/check/README.md) document verification scope. Run `./verify.sh` to verify the repository.
+- Match each event to its operation. Include clock readings and other external facts in events. Save the successor with `state = state.Step(event)` and use `state.Observe()` to decide what to do next.
+- Use [`Both`](product.go) when each component can step independently on the same event. Use `Parts` to recover the concrete states.
+- [Decide what to retain](agents/model-events.md) before reducing state. The caller owns I/O, scheduling, cancellation and resource release. Copying a state transfers no authority.
+
+From the module root, run `go test -run '^Example' -v .`. Measure [allocation and dispatch costs](README.md#cost) in your caller. See [verification](docs/verification.md) for repository checks.
