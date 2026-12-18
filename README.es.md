@@ -7,9 +7,71 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`tempo` describe lo que queda de un contrato temporal después de cada evento. Ofrece transiciones de estado puras y su composición en un único paquete Go sin dependencias.
+`tempo` permite modelar contratos temporales en Go.
 
-La ruta de importación es `code.hybscloud.com/tempo`.
+## Descripción general
+
+Una aplicación puede comunicar que una solicitud ha terminado mientras una operación de E/S aún necesita un búfer prestado. Solo es seguro devolver el búfer cuando la operación deja de usarlo.
+
+En el [ejemplo del búfer](#fin-de-la-solicitud-y-devolución-del-búfer), tanto la solicitud como el préstamo tienen su propio *estado residual*. Este valor de Go representa lo que queda por cumplir del contrato después de cada evento.
+
+`Both` combina los dos estados residuales. Una sola llamada a `Step` aplica el mismo evento a ambos y devuelve un nuevo estado. Con `Observe` se puede consultar cada resultado por separado.
+
+## Instalación
+
+`tempo` requiere Go 1.27 o posterior y no tiene dependencias externas.
+
+```sh
+go get code.hybscloud.com/tempo
+```
+
+## Fin de la solicitud y devolución del búfer
+
+En [`ExampleBoth`](example_test.go), `request` sigue el progreso de la solicitud de la aplicación y `loan` registra el estado del préstamo del búfer. La secuencia comienza con una petición de cancelación (`cancel`). El siguiente evento (`complete`) marca la solicitud como terminada mientras el préstamo sigue vigente.
+
+```go
+state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+state = state.Step(cancel)
+state = state.Step(complete)
+o := state.Observe()
+fmt.Println(o.Left.Complete, o.Right.Returned) // true false
+
+state = state.Step(settle)
+state = state.Step(returnLoan)
+o = state.Observe()
+fmt.Println(o.Left.Complete, o.Right.Returned) // true true
+```
+
+Cuando `settle` indica que la operación ha dejado de usar el búfer, quien lo tomó prestado puede devolverlo y registrar la devolución con `returnLoan`. La solicitud sigue marcada como terminada. La llamada a `Step` por sí sola nunca libera un búfer real.
+
+### Qué debe conservar el estado
+
+Compare el estado justo antes de `settle` (`done`) con el que le sigue (`settled`). En ambos, `Complete` vale `true` y `Returned` vale `false`. Como `Step` deja intacto su receptor, `ExampleProduct_Step` puede probar `returnLoan` en cada estado de forma independiente.
+
+```go
+state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+done := state.Step(cancel).Step(complete)
+settled := done.Step(settle)
+
+early := done.Step(returnLoan).Observe().Right
+late := settled.Step(returnLoan).Observe().Right
+fmt.Println(early.Rejected, early.Returned) // true false
+fmt.Println(late.Rejected, late.Returned)   // false true
+```
+
+Solo el segundo estado acepta la devolución. Por eso, `loan` debe conservar `Settled` aunque la aplicación solo muestre `Complete` y `Returned`.
+
+En general, dos historiales pueden compartir un estado si producen las mismas observaciones [ahora y después de cualquier secuencia de eventos](docs/semantics.md#histories-and-canonical-state), incluidos los intentos rechazados.
+
+Ejecute ambos ejemplos desde la raíz del repositorio.
+
+```sh
+GOWORK=off go test -run '^Example(Both|Product_Step)$' -v .
+```
+
+## Definición de un estado residual
+
+Tanto `request` como `loan` implementan [`Residual`](residual.go). Para definir su propio estado residual, elija tipos concretos para el estado `R`, los eventos `E` y las observaciones `O`. El estado debe poder copiarse de forma segura.
 
 ```go
 type Residual[R Residual[R, E, O], E, O any] interface {
@@ -18,62 +80,43 @@ type Residual[R Residual[R, E, O], E, O any] interface {
 }
 ```
 
-Use tipos concretos para los estados, eventos y observaciones. Componga contratos independientes con `Both`:
+El contrato define el estado inicial, el significado del valor cero y el tratamiento de los eventos no válidos. También determina qué eventos se admiten, cómo se aplican los plazos y cuándo termina el contrato.
 
-```go
-state := tempo.Both(requestContract, loanContract)
-state = state.Step(event)
-observation := state.Observe()
-```
+`Step` y `Observe` deben ser totales, deterministas y puros. Ambos métodos deben dejar intactas las entradas y los datos accesibles a través de ellas. Go no puede garantizar estas propiedades. Para que el resultado dependa solo de las entradas, pase las lecturas del reloj y los demás datos externos mediante eventos.
 
-`observation.Left` describe la solicitud; `observation.Right` describe el préstamo del recurso físico asociado. Completar la solicitud no implica devolver el recurso. El [ejemplo ejecutable](example_test.go) mantiene separados estos estados de avance.
-
-Las cuatro declaraciones exportadas de nivel superior son `Residual`, `Pair`, `Product` y `Both`. `Product.Parts` devuelve los estados de sus componentes para reconstruirlos explícitamente o aplicar una transformación de estado verificada.
-
-Los eventos aportan el tiempo y otros hechos externos. Cada implementación define la admisión, el rechazo, los plazos y la terminación. `tempo` no realiza E/S, planificación, cancelación ni liberación de recursos.
+En el ejemplo, cada componente puede procesar el evento recibido a partir de su propio estado. Esa independencia permite que [`Both`](product.go) los combine en un `Product`. Su método `Observe` devuelve un `Pair` con las observaciones en `Left` y `Right`. Use `Parts` para recuperar los estados concretos. Si una transición necesita consultar ambos estados, modélelos como un único estado residual.
 
 ## Integración
 
-Reutilice los tipos existentes de la pila en los tipos de eventos y observaciones del paquete consumidor. Preserve los resultados de `iox`, la propiedad de las reanudaciones de `kont`, el contexto de `cove` y los estados de avance del protocolo de `sess`. `takt` asocia las notificaciones de finalización con las operaciones enviadas. La capa de E/S nativa determina cuándo puede liberar sus búferes y demás recursos. El núcleo no necesita paquetes adaptadores ni dependencias de los paquetes responsables de esas funciones.
+El [préstamo de un búfer](agents/model-events.md) ilustra las responsabilidades de quien usa el paquete. La API de E/S determina cuándo es seguro devolver el búfer. El código que usa la API asocia cada evento con su operación y gestiona los relojes, la E/S, la planificación, la cancelación y la vida útil de los recursos. Copiar un estado residual no transfiere la propiedad de los recursos.
 
-Los estados puros independientes se componen punto a punto. Las interacciones con estado compartido requieren su propia transición conjunta. Los tipos de Go no garantizan la pureza, y copiar un estado residual nunca transfiere obligaciones sobre un extremo de comunicación, una continuación o un búfer.
+El [ejemplo de escritura en memoria](https://github.com/hayabusa-cloud/takt/blob/v0.3.0/write_session_example_test.go) muestra cómo tomar una decisión a partir de dos observaciones. Con `Both` se determina si el socket admite escrituras y si el otro extremo las permite. Antes de que `takt` ejecute la operación pendiente de `kont`, `cove.CheckSuspension` comprueba ambas condiciones.
+
+Tras escribir `"pi"` de `"ping"` en el búfer, el emisor recibe `iox.ErrWouldBlock` y conserva la suspensión y la posición de escritura. Cuando el socket vuelve a admitir escrituras, el otro extremo ya ha revocado el permiso. El emisor espera una nueva autorización para escribir `"ng"`.
+
+Un protocolo también puede distinguir entre el progreso local y la respuesta del otro extremo. Un [envío correcto en `sess`](https://github.com/hayabusa-cloud/sess/blob/v0.2.1/README.md#send-and-receive) pone el mensaje en la cola. Si el protocolo exige una confirmación tras procesar el mensaje, registre la llegada de esa confirmación como un evento independiente.
 
 ## Verificación
-
-Requiere Go 1.27 o posterior. Ejecute las pruebas del paquete con:
 
 ```sh
 GOWORK=off go test -timeout 120s -race ./...
 ```
 
-El [flujo de CI](.github/workflows/ci.yml) ejecuta las comprobaciones de Go, TLA+, las pruebas formales de Lean y los certificados. La insignia de cobertura mide el paquete de ejecución situado en la raíz.
-
-La verificación completa requiere una copia del repositorio que incluya `tools/check` y Elan con una [cadena de herramientas Lean 4.35.x](proofs/lean-version) instalada. Ejecute `./verify.sh` para las cuatro fases o seleccione una:
-
-| Comando | Comprobaciones |
-|---------|----------------|
-| `./verify.sh go` | Pruebas de carreras, vet y comparación con TLA+ de cada transición alcanzable de los componentes del ciclo de vida mediante `tempo_verify` |
-| `./verify.sh lean` | Leyes de estados residuales, respuesta condicional, servicio con equidad débil, corrección de certificados y dependencias transitivas de axiomas |
-| `./verify.sh tla` | Modelos acotados del ciclo de vida de solicitudes y del servicio repetido, con controles negativos que reproducen contraejemplos |
-| `./verify.sh certificates` | Comprobación en Lean de afirmaciones válidas sobre grafos y rechazo de certificados corruptos |
-
-Las herramientas de verificación no instalan nada. La [biblioteca Lean](proofs/README.md) es autónoma y no tiene dependencias externas. El [verificador](tools/check/README.md) es un módulo de comandos Go independiente que utiliza solo la biblioteca estándar y admite un fragmento finito documentado de TLA+. Las construcciones no admitidas y el agotamiento de los límites devuelven `not_checked`.
-
-Los [modelos](spec/README.md) declaran explícitamente los supuestos de equidad; la [semántica](docs/semantics.md) especifica su correspondencia con Go. Los certificados comprobados por el núcleo demuestran afirmaciones sobre los grafos codificados; la interpretación del código fuente sigue siendo un límite validado mediante pruebas y revisión.
+Consulte las [comprobaciones del repositorio](docs/verification.md) para ejecutar las pruebas de Go y verificar los modelos TLA+, las demostraciones en Lean y los certificados. La insignia de cobertura corresponde al paquete Go de la raíz del módulo.
 
 ## Coste
 
-El núcleo almacena valores concretos y no introduce almacenamiento dinámico. La asignación y la copia dependen de la implementación de los componentes. Las llamadas genéricas pueden permanecer en el código compilado; compare la implementación elegida con código directo equivalente antes de afirmar un coste.
+`Product` almacena los estados concretos sin reservar memoria dinámica adicional. El coste de las asignaciones de memoria y las copias depende de los componentes. El código compilado puede conservar llamadas genéricas.
 
-Conserve los tipos concretos de los componentes en los bucles críticos mediante `Parts` y `Both`. La sección de [ejecución concreta](docs/semantics.md#concrete-execution) explica el escape de eventos con punteros e incluye comparaciones de productos anidados, ciclos de vida y eventos con punteros.
+En bucles de ejecución frecuente, puede usar `Parts` para recuperar los estados concretos, llamar directamente a `Step` en cada uno y reconstruir el producto con `Both`. Respete el orden de los eventos y todos los puntos de observación. La sección sobre [ejecución con tipos concretos](docs/semantics.md#concrete-execution) trata el escape de punteros e incluye otras pruebas de rendimiento.
 
-Mida en su entorno las cargas de trabajo compuesta y directa incluidas:
+Compare las versiones compuesta y directa en las mismas condiciones.
 
 ```sh
 GOWORK=off GOMAXPROCS=1 go test -timeout 120s -run '^$' -bench '^Benchmark(Direct|Product)$' -benchmem -benchtime=100ms -count=10 -cpu=1 .
 ```
 
-El [flujo de benchmarks](.github/workflows/benchmarks.yml) ejecuta ambas cargas, exige diez muestras completas de cada una y publica el entorno y la salida sin procesar en el resumen del trabajo y en un artefacto. Su insignia indica que la recopilación se completó correctamente, no que se haya alcanzado un umbral de rendimiento. Compare mediciones de entornos y configuraciones de compilador equivalentes.
+El [flujo de trabajo de las pruebas de rendimiento](.github/workflows/benchmarks.yml) publica los datos del entorno y diez muestras por carga de trabajo en el resumen de la tarea y en un artefacto. La insignia indica que la recogida de datos se completó correctamente. El flujo no fija ningún umbral de rendimiento.
 
 ## Licencia
 

@@ -7,9 +7,71 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
 
-`tempo` décrit ce qui reste d’un contrat temporel après chaque événement. Il fournit des transitions d’état pures et leur composition dans un seul paquet Go sans dépendances.
+`tempo` permet de modéliser des contrats temporels en Go.
 
-Le chemin d’importation est `code.hybscloud.com/tempo`.
+## Vue d’ensemble
+
+Une application peut signaler la fin d’une requête alors qu’une opération d’E/S a encore besoin d’un tampon emprunté. L’emprunteur peut rendre le tampon en toute sécurité dès que l’opération a fini de l’utiliser.
+
+Dans l’[exemple du tampon](#fin-de-la-requête-et-restitution-du-tampon), la requête et le prêt ont chacun leur propre *état résiduel*. Cette valeur Go représente ce que le contrat exige encore après chaque événement.
+
+`Both` associe les deux états résiduels. Un seul appel à `Step` applique un événement aux deux et renvoie un nouvel état. L’appelant peut alors consulter les deux résultats séparément avec `Observe`.
+
+## Installation
+
+`tempo` nécessite Go 1.27 ou une version ultérieure et n’a pas de dépendances externes.
+
+```sh
+go get code.hybscloud.com/tempo
+```
+
+## Fin de la requête et restitution du tampon
+
+Dans [`ExampleBoth`](example_test.go), `request` suit la requête de l’application et `loan` suit le prêt du tampon. La séquence commence par une demande d’annulation (`cancel`). L’événement suivant (`complete`) marque la requête comme terminée alors que le tampon est toujours en prêt.
+
+```go
+state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+state = state.Step(cancel)
+state = state.Step(complete)
+o := state.Observe()
+fmt.Println(o.Left.Complete, o.Right.Returned) // true false
+
+state = state.Step(settle)
+state = state.Step(returnLoan)
+o = state.Observe()
+fmt.Println(o.Left.Complete, o.Right.Returned) // true true
+```
+
+Dès que `settle` indique que l’opération a cessé d’utiliser le tampon, l’emprunteur peut le rendre et enregistrer la restitution avec `returnLoan`. La requête reste marquée comme terminée. Un appel à `Step` ne libère jamais de tampon réel.
+
+### Informations à conserver dans l’état
+
+Comparez l’état juste avant `settle` (`done`) à celui qui le suit (`settled`). Dans les deux cas, `Complete` vaut `true` et `Returned` vaut `false`. Comme `Step` laisse son récepteur intact, `ExampleProduct_Step` peut appliquer `returnLoan` indépendamment à chacun des deux états.
+
+```go
+state := tempo.Both(request{Origin: origin, Deadline: deadline}, loan{})
+done := state.Step(cancel).Step(complete)
+settled := done.Step(settle)
+
+early := done.Step(returnLoan).Observe().Right
+late := settled.Step(returnLoan).Observe().Right
+fmt.Println(early.Rejected, early.Returned) // true false
+fmt.Println(late.Rejected, late.Returned)   // false true
+```
+
+Seul le second état accepte la restitution. Il faut donc conserver `Settled` dans `loan` même si l’application n’affiche que `Complete` et `Returned`.
+
+Plus généralement, deux historiques peuvent partager un même état s’ils donnent les mêmes observations [maintenant et après toute suite d’événements](docs/semantics.md#histories-and-canonical-state), y compris les tentatives rejetées.
+
+Exécutez les deux exemples à la racine du dépôt.
+
+```sh
+GOWORK=off go test -run '^Example(Both|Product_Step)$' -v .
+```
+
+## Définir un état résiduel
+
+Les types `request` et `loan` implémentent tous deux [`Residual`](residual.go). Pour définir votre propre état résiduel, choisissez des types concrets pour l’état `R`, les événements `E` et les observations `O`. L’état doit pouvoir être copié sans risque.
 
 ```go
 type Residual[R Residual[R, E, O], E, O any] interface {
@@ -18,62 +80,43 @@ type Residual[R Residual[R, E, O], E, O any] interface {
 }
 ```
 
-Utilisez des types concrets pour les états, les événements et les observations. Composez des contrats indépendants avec `Both` :
+Le contrat définit l’état initial, le sens de la valeur zéro et le traitement des événements invalides. Il précise aussi quels événements sont admis, comment s’appliquent les échéances et quand le contrat prend fin.
 
-```go
-state := tempo.Both(requestContract, loanContract)
-state = state.Step(event)
-observation := state.Observe()
-```
+`Step` et `Observe` doivent être des fonctions totales, déterministes et pures. Ces deux méthodes doivent laisser intactes les entrées et les données accessibles par leur intermédiaire. Go ne peut pas garantir ces propriétés. Pour que le résultat dépende uniquement des entrées, transmettez les relevés d’horloge et les autres données externes sous forme d’événements.
 
-`observation.Left` décrit la requête ; `observation.Right` décrit le prêt de ressource physique associé. L’achèvement de la requête n’implique pas la restitution de la ressource. L’[exemple exécutable](example_test.go) distingue ces deux états d’avancement.
-
-Les quatre déclarations exportées de premier niveau sont `Residual`, `Pair`, `Product` et `Both`. `Product.Parts` renvoie les états des composants pour une reconstruction explicite ou une transformation d’état vérifiée.
-
-Les événements apportent le temps et les autres faits externes. Chaque implémentation définit l’admission, le rejet, les échéances et la terminaison. `tempo` n’effectue ni E/S, ni ordonnancement, ni annulation, ni libération de ressources.
+Dans l’exemple, chaque composant peut traiter l’événement reçu à partir de son propre état. Cette indépendance permet à [`Both`](product.go) de les associer dans un `Product`. Sa méthode `Observe` renvoie un `Pair` dont les champs `Left` et `Right` contiennent les deux observations. Utilisez `Parts` pour retrouver les états concrets. Si une transition doit consulter les deux états, regroupez-les dans un seul état résiduel.
 
 ## Intégration
 
-Réutilisez les types existants de la pile dans les types d’événements et d’observations du paquet consommateur. Préservez les résultats d’`iox`, la propriété des continuations de reprise de `kont`, le contexte de `cove` et les états d’avancement du protocole de `sess`. `takt` associe les notifications de fin d’E/S aux opérations soumises. La couche d’E/S native détermine quand elle peut libérer ses tampons et ses autres ressources. Le noyau n’a besoin ni de paquets adaptateurs ni de dépendances envers les paquets responsables de ces fonctions.
+Le [prêt d’un tampon](agents/model-events.md) illustre le rôle de l’appelant. L’API d’E/S détermine à quel moment on peut rendre le tampon sans risque. L’appelant associe chaque événement à son opération et gère les horloges, les E/S, l’ordonnancement, l’annulation et la durée de vie des ressources. La copie d’un état résiduel ne transfère pas la propriété des ressources.
 
-Les états purs indépendants se composent point par point. Les interactions sur un état partagé nécessitent leur propre transition conjointe. Les types Go ne garantissent pas la pureté, et copier un état résiduel ne transfère jamais les obligations liées à une extrémité de communication, une continuation ou un tampon.
+L’[exemple d’écriture en mémoire](https://github.com/hayabusa-cloud/takt/blob/v0.3.0/write_session_example_test.go) montre comment prendre une décision à partir de deux observations. `Both` permet de suivre la disponibilité de la socket en écriture et l’autorisation accordée par le pair. Avant que `takt` ne lance l’opération `kont` en attente, `cove.CheckSuspension` vérifie ces deux conditions.
+
+Après avoir écrit les deux premiers octets de `"ping"`, soit `"pi"`, dans le tampon, l’émetteur reçoit `iox.ErrWouldBlock` et conserve la suspension et la position d’écriture. Quand la socket redevient disponible, le pair a révoqué son autorisation. L’émetteur attend une nouvelle autorisation pour écrire `"ng"`.
+
+Un protocole peut également distinguer la progression locale de la réponse du pair. Un [envoi réussi avec `sess`](https://github.com/hayabusa-cloud/sess/blob/v0.2.1/README.md#send-and-receive) place le message dans la file d’attente. Si le protocole exige que le pair confirme le traitement du message, enregistrez la réception de cette confirmation comme un événement distinct.
 
 ## Vérification
-
-Go 1.27 ou une version ultérieure est requis. Lancez les tests du paquet avec :
 
 ```sh
 GOWORK=off go test -timeout 120s -race ./...
 ```
 
-Le [workflow CI](.github/workflows/ci.yml) vérifie Go, TLA+, les preuves Lean et les certificats. Le badge de couverture porte sur le paquet d’exécution à la racine.
-
-La vérification complète nécessite une copie du dépôt incluant `tools/check` et Elan avec une [chaîne d’outils Lean 4.35.x](proofs/lean-version) déjà installée. Lancez `./verify.sh` pour les quatre phases, ou sélectionnez-en une :
-
-| Commande | Vérifications |
-|----------|---------------|
-| `./verify.sh go` | Détection des courses de données, vet et comparaison avec TLA+ de chaque transition accessible des composants du cycle de vie via `tempo_verify` |
-| `./verify.sh lean` | Lois des états résiduels, réponse conditionnelle, service sous équité faible, correction des certificats et dépendances transitives aux axiomes |
-| `./verify.sh tla` | Modèles bornés du cycle de vie des requêtes et du service répété, avec contrôles négatifs reproduisant les contre-exemples |
-| `./verify.sh certificates` | Vérification par Lean des assertions valides sur les graphes et rejet des certificats corrompus |
-
-Les outils de vérification n’installent rien. La [bibliothèque Lean](proofs/README.md) est autonome et n’a aucune dépendance externe. Le [vérificateur](tools/check/README.md) est un module de commande Go indépendant qui utilise uniquement la bibliothèque standard et prend en charge un fragment fini documenté de TLA+. Les constructions non prises en charge et l’épuisement des limites renvoient `not_checked`.
-
-Les [modèles](spec/README.md) déclarent explicitement les hypothèses d’équité ; la [sémantique](docs/semantics.md) définit leur correspondance avec Go. Les certificats vérifiés par le noyau prouvent des assertions sur les graphes encodés ; l’interprétation du code source reste une frontière validée par les tests et la revue.
+Les [procédures de vérification du dépôt](docs/verification.md) décrivent les tests Go, les modèles TLA+, les preuves Lean et les certificats. Le badge de couverture concerne le paquet Go à la racine du module.
 
 ## Coût
 
-Le noyau stocke des valeurs concrètes et n’introduit aucun stockage dynamique. L’allocation et la copie dépendent de l’implémentation des composants. Des appels génériques peuvent subsister dans le code compilé ; comparez l’implémentation choisie à du code direct équivalent avant d’avancer une conclusion sur le coût.
+`Product` stocke les états concrets sans allouer lui-même de mémoire dynamique. Les allocations et les copies dépendent des composants. Des appels génériques peuvent subsister dans le code compilé.
 
-Conservez les types concrets des composants dans les boucles critiques avec `Parts` et `Both`. La section sur l’[exécution concrète](docs/semantics.md#concrete-execution) explique l’échappement des événements contenant des pointeurs et propose des comparaisons de produits imbriqués, de cycles de vie et d’événements contenant des pointeurs.
+Dans une boucle très sollicitée, vous pouvez récupérer les états concrets avec `Parts`, appeler directement `Step` sur chacun et reconstituer le produit avec `Both`. Préservez l’ordre des événements et chaque point d’observation. La section sur l’[exécution avec des types concrets](docs/semantics.md#concrete-execution) aborde l’échappement des pointeurs et présente d’autres mesures de performance.
 
-Mesurez dans votre environnement les charges de travail composée et directe fournies :
+Comparez les versions composée et directe dans les mêmes conditions.
 
 ```sh
 GOWORK=off GOMAXPROCS=1 go test -timeout 120s -run '^$' -bench '^Benchmark(Direct|Product)$' -benchmem -benchtime=100ms -count=10 -cpu=1 .
 ```
 
-Le [workflow de benchmarks](.github/workflows/benchmarks.yml) exécute ces deux charges, exige dix échantillons complets par charge et publie l’environnement ainsi que la sortie brute dans le résumé du job et un artefact. Son badge indique que la collecte a réussi, pas qu’un seuil de performance a été atteint. Comparez des mesures obtenues avec des environnements et des réglages du compilateur équivalents.
+Le [workflow de mesure des performances](.github/workflows/benchmarks.yml) publie les caractéristiques de l’environnement et dix échantillons par charge de travail dans le résumé de la tâche et dans un artefact. Le badge indique que la collecte a réussi. Le workflow ne fixe aucun seuil de performance.
 
 ## Licence
 
