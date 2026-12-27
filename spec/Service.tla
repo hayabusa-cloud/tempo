@@ -19,6 +19,12 @@ Spec == Init /\ [][Next]_vars
 FairSpec == Spec /\ WF_vars(Admit) /\ WF_vars(Serve) /\ WF_vars(Retire)
 OwnerSpec == Spec /\ WF_vars(Admit) /\ WF_vars(ServeAt(0)) /\ WF_vars(ServeAt(1)) /\ WF_vars(Retire)
 
+\* Each admission renews the handoff budget. While pending, only Move
+\* changes the owner and it strictly decreases the rank 1 - owner.
+RankedAdmit == phase = 0 /\ phase' = 1 /\ owner' = 0
+RankedNext == RankedAdmit \/ Serve \/ Retire \/ (owner = 0 /\ Move)
+RankedSpec == Init /\ [][RankedNext]_vars /\ WF_vars(ServeAt(0)) /\ WF_vars(ServeAt(1))
+
 TypeOK == phase \in 0..2 /\ owner \in 0..1
 Response == [](phase = 1 => <>(phase = 2))
 Recurring == []<>(phase = 2)

@@ -1,0 +1,13 @@
+{
+  "events": ["tick", "complete"],
+  "states": [
+    {"output": "open",    "next": [1, 4]},
+    {"output": "open",    "next": [2, 4]},
+    {"output": "open",    "next": [3, 4]},
+    {"output": "expired", "next": [3, 5]},
+    {"output": "done",    "next": [4, 4]},
+    {"output": "late",    "next": [5, 5]}
+  ],
+  "base": [0, 0, 0, 0, 1, 1],
+  "labels": 4
+}

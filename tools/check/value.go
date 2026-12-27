@@ -175,20 +175,26 @@ func admitSort(v value, path string, sorts map[string]string) error {
 	return nil
 }
 
+// A deferred parameter gets its value once per candidate, before the body.
+type binding struct {
+	value   value
+	initial *value
+}
+
 type context struct {
 	before state
 	after  state
-	locals map[string]value
+	locals map[string]binding
 	old    *value
-	stack  []string
+	depth  int
 }
 
 func (c context) bind(name string, v value) context {
-	locals := make(map[string]value, len(c.locals)+1)
+	locals := make(map[string]binding, len(c.locals)+1)
 	for k, a := range c.locals {
 		locals[k] = a
 	}
-	locals[name] = v
+	locals[name] = binding{value: v}
 	c.locals = locals
 	return c
 }
@@ -482,17 +488,22 @@ func (e *evaluator) member(a, domain value) (bool, error) {
 		if len(a.fields) != len(domain.fields) {
 			return false, nil
 		}
-		for name, d := range domain.fields {
-			v, ok := a.fields[name]
-			if !ok {
+		names := fieldNames(domain.fields)
+		for _, name := range names {
+			if _, ok := a.fields[name]; !ok {
 				return false, nil
 			}
-			yes, err := e.member(v, d)
-			if err != nil || !yes {
-				return yes, err
-			}
 		}
-		return true, nil
+		// A mismatch must not hide an unsupported comparison in another field.
+		match := true
+		for _, name := range names {
+			yes, err := e.member(a.fields[name], domain.fields[name])
+			if err != nil {
+				return false, err
+			}
+			match = match && yes
+		}
+		return match, nil
 	case "set":
 		for _, v := range domain.list {
 			yes, err := e.equal(a, v)

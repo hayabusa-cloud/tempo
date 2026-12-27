@@ -24,6 +24,7 @@ type result struct {
 	Counterexample *counterexample `json:"counterexample,omitempty"`
 	Error          string          `json:"error,omitempty"`
 	Proof          string          `json:"proof,omitempty"`
+	Residual       *analysis       `json:"residual,omitempty"`
 	proof          *proofData
 }
 

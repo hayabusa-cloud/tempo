@@ -8,14 +8,18 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 )
+
+// Standard names are unavailable for bindings but can be record fields.
+func standardName(name string) bool {
+	return name == "STRING" || name == "Nat" || name == "Int"
+}
 
 // Binding legality uses the declaration-time context, before later globals
 // exist. Rechecking it when an operator is expanded would capture valid locals.
 func (m *module) bindName(name string, bound map[string]bool) error {
 	_, defined := m.defs[name]
-	if bound[name] || defined || slices.Contains(m.constants, name) || slices.Contains(m.variables, name) || name == "Nat" || name == "Int" {
+	if bound[name] || defined || slices.Contains(m.constants, name) || slices.Contains(m.variables, name) || standardName(name) {
 		return fmt.Errorf("binding %s shadows an existing name", name)
 	}
 	bound[name] = true
@@ -43,18 +47,59 @@ func (m *module) bindings(n *node, bound map[string]bool) error {
 		if err := m.bindName(n.text, local); err != nil {
 			return err
 		}
-		return m.bindings(n.args[1], local)
+		if err := m.bindings(n.args[1], local); err != nil {
+			return err
+		}
+		if n.op == "\\E" {
+			n.assigns = n.args[1].assigns
+		}
+		return nil
 	}
 	for _, a := range n.args {
 		if err := m.bindings(a, bound); err != nil {
 			return err
 		}
 	}
+	// Only relation positions can supply assignments. A comparison inside
+	// a test, domain or value argument stays a predicate. Resolve targets
+	// here, before later declarations can reuse a local name.
+	switch n.op {
+	case "name", "call":
+		if d, ok := m.defs[n.text]; ok {
+			n.assigns = d.body.assigns
+		}
+	case "group":
+		n.assigns = n.args[0].assigns
+	case "UNCHANGED":
+		n.assigns = assignNext
+	case "if":
+		n.assigns = n.args[1].assigns | n.args[2].assigns
+	case "binary":
+		switch n.text {
+		case "/\\", "\\/":
+			n.assigns = n.args[0].assigns | n.args[1].assigns
+		case "=", "\\in":
+			lhs := n.args[0].ungroup()
+			if lhs.op == "prime" {
+				n.assigns = assignNext
+			} else if lhs.op == "name" && slices.Contains(m.variables, lhs.text) {
+				n.assigns = assignInitial
+			}
+		}
+	}
+	return nil
+}
+
+func checkOperatorDepth(depth int, name string) error {
+	const limit = 128
+	if depth >= limit {
+		return fmt.Errorf("operator expansion depth exceeds %d at %s", limit, name)
+	}
 	return nil
 }
 
 // Levels are constant, state, action, and temporal, respectively.
-func (m *module) level(n *node, bound map[string]int, stack []string) (int, error) {
+func (m *module) level(n *node, bound map[string]int) (int, error) {
 	if n == nil {
 		return 0, fmt.Errorf("missing expression")
 	}
@@ -93,22 +138,6 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 		if _, ok := bound[n.text]; ok {
 			return 0, fmt.Errorf("value binding %s cannot be applied as an operator", n.text)
 		}
-		if strings.HasPrefix(n.text, "WF_") {
-			if len(n.args) != 1 {
-				return 0, fmt.Errorf("WF requires one action")
-			}
-			if _, err := m.variableList(&node{op: "name", text: strings.TrimPrefix(n.text, "WF_")}, nil); err != nil {
-				return 0, err
-			}
-			l, err := m.level(n.args[0], bound, stack)
-			if err != nil {
-				return 0, err
-			}
-			if l > 2 {
-				return 0, fmt.Errorf("temporal fairness action")
-			}
-			return 3, nil
-		}
 		d, ok := m.defs[n.text]
 		if !ok {
 			return 0, fmt.Errorf("line %d: unknown or unsupported operator %s", n.line, n.text)
@@ -116,33 +145,20 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 		if len(d.params) != len(n.args) {
 			return 0, fmt.Errorf("wrong arity for %s", n.text)
 		}
-		if slices.Contains(stack, n.text) || len(stack) >= 128 {
-			return 0, fmt.Errorf("recursive operator %s is unsupported", n.text)
-		}
-		local := map[string]int{}
-		key := n.text + ":"
-		for i, name := range d.params {
-			l, err := m.level(n.args[i], bound, stack)
+		// A value argument can raise the body from constant to state level.
+		// Every argument counts, even if the body ignores its parameter.
+		highest := d.baseLevel
+		for _, arg := range n.args {
+			l, err := m.level(arg, bound)
 			if err != nil {
 				return 0, err
 			}
 			if l > 1 {
 				return 0, fmt.Errorf("operator arguments must be values, not actions")
 			}
-			local[name] = l
-			key += fmt.Sprint(l)
+			highest = max(highest, l)
 		}
-		if l, ok := m.levels[key]; ok {
-			return l, nil
-		}
-		l, err := m.level(d.body, local, append(slices.Clone(stack), n.text))
-		if err == nil {
-			if m.levels == nil {
-				m.levels = map[string]int{}
-			}
-			m.levels[key] = l
-		}
-		return l, err
+		return highest, nil
 	}
 	switch n.op {
 	case "-":
@@ -165,7 +181,7 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 		if err := unshadowed(n.args[0], bound); err != nil {
 			return 0, err
 		}
-		if _, err := m.variableList(n.args[0], nil); err != nil {
+		if _, err := m.variableList(n.args[0], 0); err != nil {
 			return 0, err
 		}
 		return 2, nil
@@ -181,7 +197,7 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 				return 0, fmt.Errorf("duplicate LET binding %s", name)
 			}
 			seen[name] = true
-			l, err := m.level(n.args[i], local, stack)
+			l, err := m.level(n.args[i], local)
 			if err != nil {
 				return 0, err
 			}
@@ -191,10 +207,10 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 			local[name] = l
 			highest = max(highest, l)
 		}
-		l, err := m.level(n.args[len(n.args)-1], local, stack)
+		l, err := m.level(n.args[len(n.args)-1], local)
 		return max(highest, l), err
 	case "\\E", "\\A":
-		d, err := m.level(n.args[0], bound, stack)
+		d, err := m.level(n.args[0], bound)
 		if err != nil {
 			return 0, err
 		}
@@ -206,12 +222,12 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 			local = map[string]int{}
 		}
 		local[n.text] = d
-		l, err := m.level(n.args[1], local, stack)
+		l, err := m.level(n.args[1], local)
 		return max(d, l), err
 	}
 	highest := 0
 	for _, a := range n.args {
-		l, err := m.level(a, bound, stack)
+		l, err := m.level(a, bound)
 		if err != nil {
 			return 0, err
 		}
@@ -220,7 +236,7 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 	switch n.op {
 	case "[]", "<>":
 		if highest == 2 {
-			a, err := m.expand(n.args[0], nil)
+			a, _, err := m.expand(n.args[0], 0)
 			if err != nil {
 				return 0, err
 			}
@@ -229,9 +245,15 @@ func (m *module) level(n *node, bound map[string]int, stack []string) (int, erro
 			}
 		}
 		return 3, nil
-	case "actionbox":
+	case "actionbox", "WF_":
 		if highest > 2 {
 			return 0, fmt.Errorf("temporal expression inside an action")
+		}
+		if _, err := m.subscriptVariables(n.text); err != nil {
+			return 0, err
+		}
+		if n.op == "WF_" {
+			return 3, nil
 		}
 		return 2, nil
 	}
@@ -252,26 +274,29 @@ func unshadowed(n *node, bound map[string]int) error {
 	return nil
 }
 
-func (m *module) variableList(n *node, stack []string) ([]string, error) {
+func (m *module) variableList(n *node, depth int) ([]string, error) {
 	if n.op == "group" {
-		return m.variableList(n.args[0], stack)
+		return m.variableList(n.args[0], depth)
 	}
 	if n.op == "name" {
 		if slices.Contains(m.variables, n.text) {
 			return []string{n.text}, nil
 		}
 		d, ok := m.defs[n.text]
-		if !ok || len(d.params) != 0 || slices.Contains(stack, n.text) || len(stack) >= 128 {
+		if !ok || len(d.params) != 0 {
 			return nil, fmt.Errorf("expected a variable or tuple of variables: %s", n.text)
 		}
-		return m.variableList(d.body, append(slices.Clone(stack), n.text))
+		if err := checkOperatorDepth(depth, n.text); err != nil {
+			return nil, err
+		}
+		return m.variableList(d.body, depth+1)
 	}
 	if n.op != "tuple" {
 		return nil, fmt.Errorf("expected a variable or tuple of variables")
 	}
 	var names []string
 	for _, a := range n.args {
-		part, err := m.variableList(a, stack)
+		part, err := m.variableList(a, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -285,8 +310,12 @@ func (m *module) variableList(n *node, stack []string) ([]string, error) {
 	return names, nil
 }
 
+func (m *module) subscriptVariables(name string) ([]string, error) {
+	return m.variableList(&node{op: "name", text: name}, 0)
+}
+
 func (m *module) fullSubscript(name string) error {
-	names, err := m.variableList(&node{op: "name", text: name}, nil)
+	names, err := m.subscriptVariables(name)
 	if err != nil {
 		return err
 	}
@@ -298,8 +327,11 @@ func (m *module) fullSubscript(name string) error {
 
 func (m *module) expressionLevel(n *node, c context) (int, error) {
 	bound := map[string]int{}
-	for name := range c.locals {
+	for name, b := range c.locals {
 		bound[name] = 0
+		if b.initial != nil {
+			bound[name] = 1
+		}
 	}
-	return m.level(n, bound, c.stack)
+	return m.level(n, bound)
 }

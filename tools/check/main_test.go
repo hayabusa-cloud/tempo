@@ -44,6 +44,7 @@ func TestMain(m *testing.M) {
 }
 
 type report struct {
+	Residual            *analysisReport
 	Status              string `json:"status"`
 	States, Transitions int
 	Complete            bool
@@ -59,7 +60,7 @@ type report struct {
 
 func invoke(t testing.TB, args ...string) report {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0 halt_on_error=1")
@@ -67,6 +68,9 @@ func invoke(t testing.TB, args ...string) report {
 		cmd.Env = append(cmd.Env, "GOCOVERDIR="+dir)
 	}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("checker %v: %v\n%s", args, ctx.Err(), out)
+	}
 	code := 0
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
@@ -179,6 +183,10 @@ P == <> (x = 1)`, "PROPERTY P", "violation"},
 Next == (x' = x.missing /\ FALSE) \/ (UNCHANGED x)
 Spec == Init /\ [][Next]_vars
 P == x.n = 0`, "INVARIANT P", "ok"},
+		{"false guard preserves type errors", `Init == x = 0
+Next == FALSE /\ x /\ (x' = 0)
+Spec == Init /\ [][Next]_vars
+P == x = 0`, "INVARIANT P", "not_checked"},
 		{"simultaneous record updates", `Init == x = [a |-> 0, b |-> 1]
 Next == x' = [x EXCEPT !.a = x.b, !.b = x.a]
 Spec == Init /\ [][Next]_vars
@@ -229,6 +237,171 @@ P == <> (x = 1)`, "PROPERTY P", "violation"},
 	}
 }
 
+func TestStringBinding(t *testing.T) {
+	const source = `---- MODULE Test ----
+VARIABLE String
+Init == String = [STRING |-> TRUE]
+Next == UNCHANGED String
+Spec == Init /\ [][Next]_String
+P == String.STRING
+====`
+	for _, tc := range []struct{ name, status string }{
+		{"String", "ok"},
+		{"STRING", "not_checked"},
+	} {
+		r := model(t, strings.ReplaceAll(source, "String", tc.name), "SPECIFICATION Spec\nINVARIANT P")
+		if r.Status != tc.status {
+			t.Errorf("VARIABLE %s: got %+v, want %s", tc.name, r, tc.status)
+		}
+	}
+}
+
+func TestInitialGuardBeforeVariable(t *testing.T) {
+	const source = `---- MODULE Test ----
+EXTENDS Integers
+%s
+VARIABLE x
+Init == (Gate(0) /\ x = 1) \/ (Gate(1) /\ x = 0)
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_x
+P == x = 1
+====`
+	for _, guard := range []string{
+		`Gate(x) == x = 0`,
+		`Gate(x) == (x) \in {0}`,
+		`Gate(n) == \E x \in {n} : x = 0`,
+	} {
+		r := model(t, fmt.Sprintf(source, guard), "SPECIFICATION Spec\nINVARIANT P")
+		if r.Status != "ok" || r.States != 1 {
+			t.Errorf("%s: want only x = 1, got %+v", guard, r)
+		}
+	}
+}
+
+func TestInitialGuardArguments(t *testing.T) {
+	const source = `---- MODULE Test ----
+EXTENDS Integers
+Positive(n) == n > 0
+One(x) == x = 1
+VARIABLE x
+Threshold(n) == 0
+Above(limit) == x > limit
+Conditional(n) == IF n > 0 THEN TRUE ELSE FALSE
+Exists(n) == \E k \in {n} : k = 1
+Disabled(n) == FALSE /\ n > 0
+Candidates(lo, n) == x \in {lo, 1} /\ Positive(n)
+Select(n) == Candidates(0, n + 0)
+Init == %s
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_x
+P == x = 1
+Q == x = 0
+====`
+	for _, init := range []string{
+		`x \in {0,1} /\ Positive(x)`,
+		`Positive(x) /\ x \in {0,1}`,
+		`x \in {0,1} /\ One(x)`,
+		`x \in {0,1} /\ Above(Threshold(x))`,
+		`x \in {0,1} /\ Conditional(x)`,
+		`Exists(x) /\ x \in {0,1}`,
+		`(IF x = 1 THEN TRUE ELSE FALSE) /\ x \in {0,1}`,
+		`x \in {0,1} /\ (\E k \in {x} : k = 1)`,
+		`(FALSE /\ Positive(x)) \/ x = 1`,
+		`Disabled(x) \/ x = 1`,
+		`(IF FALSE THEN x > 0 ELSE FALSE) \/ x = 1`,
+		`(\E k \in {} : x > k) \/ x = 1`,
+		`\E k \in {1} : Candidates(0, x + k - 1)`,
+		`Select(x)`,
+	} {
+		r := model(t, fmt.Sprintf(source, init), "SPECIFICATION Spec\nINVARIANT P")
+		if r.Status != "ok" || !r.Complete || r.States != 1 || r.Transitions != 1 {
+			t.Errorf("%s: want only x = 1 with a self-loop, got %+v", init, r)
+		}
+	}
+
+	// Replay must recover the same initial state.
+	r := model(t, fmt.Sprintf(source, `Candidates(0, x) /\ Exists(x)`), "SPECIFICATION Spec\nINVARIANT Q")
+	c := r.Counterexample
+	if r.Status != "violation" || c == nil || len(c.Stem) != 1 || c.Stem[0]["x"] != json.Number("1") {
+		t.Fatalf("want initial counterexample x = 1, got %+v", r)
+	}
+}
+
+func TestPostStateGuard(t *testing.T) {
+	const source = `Init == x = 0
+Post == IF x' = 1 THEN x = 0 ELSE FALSE
+Next == %s
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Live == <> (x = 1)
+Zero == x = 0`
+	for _, next := range []string{
+		`x' \in {0,1,2} /\ Post`,
+		`(IF x' = 1 THEN x = 0 ELSE FALSE) /\ x' \in {0,1,2}`,
+		`x' \in {0,1,2} /\ (Post = TRUE)`,
+	} {
+		r := model(t, scalar(fmt.Sprintf(source, next)), "SPECIFICATION Spec\nPROPERTY Live")
+		if r.Status != "ok" || !r.Complete || r.States != 2 || r.Transitions != 3 {
+			t.Errorf("%s: want only 0 → 1 and stuttering, got %+v", next, r)
+		}
+	}
+
+	r := model(t, scalar(fmt.Sprintf(source, `Post /\ x' \in {0,1,2}`)), "SPECIFICATION Spec\nINVARIANT Zero")
+	c := r.Counterexample
+	if r.Status != "violation" || c == nil || len(c.Stem) != 2 ||
+		c.Stem[0]["x"] != json.Number("0") || c.Stem[1]["x"] != json.Number("1") {
+		t.Fatalf("want replay of 0 → 1, got %+v", r)
+	}
+}
+
+func TestInitialGuardUnusedArguments(t *testing.T) {
+	const source = `Keep(n) == TRUE
+Fixed(n) == x = 1
+Both(n) == x \in {0,1}
+Forward(n) == Fixed({n, FALSE})
+Init == %s
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_vars
+P == x \in {0,1}`
+	const config = "SPECIFICATION Spec\nINVARIANT P"
+	r := model(t, scalar(fmt.Sprintf(source, `Both({x, 2})`)), config)
+	if r.Status != "ok" || r.States != 2 {
+		t.Fatalf("valid unused argument: %+v", r)
+	}
+	for _, init := range []string{
+		`x = 1 /\ Keep({x, FALSE})`,
+		`Keep(x = FALSE) /\ x = 1`,
+		`Fixed({x, FALSE})`,
+		`Both(IF x = 0 THEN {x} ELSE {x, FALSE})`,
+		`Forward(x)`,
+	} {
+		t.Run(init, func(t *testing.T) {
+			requireRejected(t, scalar(fmt.Sprintf(source, init)), config)
+		})
+	}
+}
+
+func TestRecordSetMembership(t *testing.T) {
+	const spec = `Init == x = [a |-> 0, b |-> "hi"]
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_vars
+P == `
+	for _, tc := range []struct{ name, predicate, status string }{
+		{"member", `x \in [b : {"hi"}, a : {0}]`, "ok"},
+		{"nonmember", `x \notin [a : {1}, b : {"hi"}]`, "ok"},
+		{"different fields", `x \notin [b : {2}, c : {3}]`, "ok"},
+		{"mismatch before error", `x \notin [a : {1}, b : {2}]`, "not_checked"},
+		{"error before mismatch", `x \in [b : {2}, a : {1}]`, "not_checked"},
+		{"nested mismatch", `[r |-> x] \notin [r : [a : {1}, b : {2}]]`, "not_checked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := model(t, scalar(spec+tc.predicate), "SPECIFICATION Spec\nINVARIANT P")
+			if r.Status != tc.status || tc.status == "not_checked" && !strings.Contains(r.Error, "cross-sort comparison") {
+				t.Fatalf("got %+v, want %s", r, tc.status)
+			}
+		})
+	}
+}
+
 func TestOperatorPrecedence(t *testing.T) {
 	for _, tc := range []struct{ name, expression, directive, status string }{
 		{"eventual comparison", `<> (x = 0)`, "PROPERTY", "ok"},
@@ -270,6 +443,120 @@ func TestOperatorPrecedence(t *testing.T) {
 	}
 }
 
+func requireRejected(t *testing.T, source, config string, flags ...string) report {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "Check.lean")
+	r := model(t, source, config, append(flags, "-proof", path)...)
+	if r.Status != "not_checked" || r.Error == "" || r.Proof != "" {
+		t.Fatalf("expected rejection, got %+v", r)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected no proof for rejected input, stat: %v", err)
+	}
+	return r
+}
+
+func TestTokenBoundaries(t *testing.T) {
+	const prefix = "Init == x = -2\nNext == UNCHANGED x\nSpec == Init /\\ [][Next"
+	const spec = prefix + "]_x\n"
+	const config = "SPECIFICATION Spec\nINVARIANT P"
+	for _, tc := range []struct{ name, body, cfg string }{
+		{"left arrow", spec + "P == x<-1", config},
+		{"equals less", spec + "P == <<x>>=<<-2>>", config},
+		{"configuration arrow", "CONSTANT C\n" + spec + "P == C", config + "\nCONSTANT C = -2<-1"},
+		{"configuration tuple", "CONSTANT C\n" + spec + "P == C = <<0>>", config + "\nCONSTANT C=<<0>>"},
+		{"tuple suffix", spec + "Wrapped == <<x>>_Other == TRUE\nP == TRUE", config},
+		{"record suffix", spec + "Wrapped == [thing |-> x]_Other == TRUE\nP == TRUE", config},
+		{"split box", prefix + "] _x\nP == TRUE", config},
+		{"comment in box", prefix + "](* gap *)_x\nP == TRUE", config},
+		{"missing subscript", spec + "/\\ WF_ (Next)\nP == TRUE", config},
+		{"two actions", spec + "/\\ WF_x(Next, Next)\nP == TRUE", config},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := requireRejected(t, scalar(tc.body), tc.cfg)
+			if r.Complete || r.States != 0 {
+				t.Fatalf("explored invalid input: %+v", r)
+			}
+		})
+	}
+
+	r := model(t, scalar(spec+`P == x< -1 /\ <<x>>=(* gap *)<<-2>>`), config)
+	if r.Status != "ok" || !r.Complete {
+		t.Fatalf("separated operators: %+v", r)
+	}
+	for _, gap := range []string{"", " ", "(* gap *)", "\n"} {
+		source := scalar(fmt.Sprintf(`Init == x = 0
+Next == x = 0 /\ x' = 1
+Spec == Init /\ [][Next]_%[1]svars /\ WF_%[1]svars(Next)
+P == <> (x = 1)`, gap))
+		r := model(t, source, "SPECIFICATION Spec\nPROPERTY P")
+		if r.Status != "ok" || !r.Complete || r.States != 2 || r.Transitions != 3 {
+			t.Fatalf("subscript separator %q: %+v", gap, r)
+		}
+	}
+}
+
+func TestExceptPaths(t *testing.T) {
+	const base = `Init == x = 0
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_vars
+R == [a |-> [b |-> 0, c |-> 1], ab |-> 2]
+`
+	const config = "SPECIFICATION Spec\nINVARIANT P"
+	// Paths and replacements must stay paired even in reverse field order.
+	valid := scalar(base + `Update == [R EXCEPT !.ab = @ + 3, !.a.c = @ + 2, !.a.b = @ + 1]
+P == Update = [a |-> [b |-> 1, c |-> 3], ab |-> 5]`)
+	if r := model(t, valid, config); r.Status != "ok" {
+		t.Fatalf("disjoint paths: %+v", r)
+	}
+	for _, tc := range []struct{ name, body, config string }{
+		{"unused duplicate", `Unused == [R EXCEPT !.a.b = 1, !.a.b = 2]
+P == TRUE`, config},
+		{"parent first", `P == IF x = 0 THEN TRUE ELSE [R EXCEPT !.a = R.a, !.ab = 0, !.a.b = 1] = R`, config},
+		{"child first", `P == IF x = 0 THEN TRUE ELSE [R EXCEPT !.a.b = 1, !.a = R.a] = R`, config},
+		{"configuration", "CONSTANT C\nP == C = 0", config + `
+CONSTANT C = IF TRUE THEN 0 ELSE [[a |-> 0] EXCEPT !.a = 1, !.a = 2]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := requireRejected(t, scalar(base+tc.body), tc.config)
+			if r.States != 0 || !strings.Contains(r.Error, "overlapping EXCEPT") {
+				t.Fatalf("expected overlap rejection before exploration: %+v", r)
+			}
+		})
+	}
+}
+
+func TestConfigKeywords(t *testing.T) {
+	// Make each would-be directive resolve as a valid operator in the module.
+	const body = `Init == x = 0
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_vars
+INVARIANT == Spec
+CONSTRAINT == TRUE
+Limit == x = 0
+P == CONSTRAINT /\ Limit
+VIEW == []P
+VIEWPOINT == VIEW`
+	const spec = "SPECIFICATION Spec\n"
+	source := scalar(body)
+	if r := model(t, source, spec+"INVARIANT P\nPROPERTY VIEWPOINT"); r.Status != "ok" || len(r.Checked) != 2 {
+		t.Fatalf("legal module names or keyword prefix rejected: %+v", r)
+	}
+	for _, tc := range []struct{ name, config string }{
+		{"before list", spec + "CONSTRAINT Limit\nINVARIANT P"},
+		{"after invariant", spec + "INVARIANT P\nCONSTRAINT Limit"},
+		{"after property", spec + "PROPERTY VIEWPOINT\nVIEW VIEWPOINT"},
+		{"specification name", "SPECIFICATION INVARIANT\nINVARIANT P"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireRejected(t, source, tc.config)
+		})
+	}
+	t.Run("assignment target", func(t *testing.T) {
+		requireRejected(t, scalar("CONSTANT ALIAS\n"+body), "CONSTANT ALIAS = 0\n"+spec+"INVARIANT P")
+	})
+}
+
 func TestRejectedSpecifications(t *testing.T) {
 	base := `Init == x = 0
 Next == x' = 1
@@ -278,10 +565,18 @@ P == TRUE`
 	for _, tc := range []struct{ name, old, next string }{
 		{"unconstrained state", "Next == x' = 1", "Next == TRUE"},
 		{"primed dependency", "Next == x' = 1", "Next == x' = x' + 1"},
+		{"primed conditional assignment", "Next == x' = 1", "Set == x' = 1\nNext == x' = 1 /\\ (IF x' = 1 THEN Set ELSE FALSE)"},
+		{"primed conditional unchanged", "Next == x' = 1", `Next == x' = 1 /\ (IF x' = 1 THEN TRUE ELSE UNCHANGED x)`},
 		{"initial dependency", "Init == x = 0", "Init == x = x + 1"},
+		{"initial dependency through parameter", "Init == x = 0", "Set(n) == x = n\nInit == x = 0 /\\ Set(x)"},
+		{"initial dependency through unused argument", "Init == x = 0", "Threshold(n) == 0\nInit == x = Threshold(x)"},
+		{"initial conditional assignment", "Init == x = 0", "Set == x = 0\nInit == x = 0 /\\ (IF x = 0 THEN Set ELSE FALSE)"},
+		{"initial existential assignment", "Init == x = 0", `Init == x = 0 /\ (\E k \in {x} : x = k)`},
 		{"infinite domain", "Init == x = 0", `Init == x \in Nat`},
 		{"duplicate assignment", "Next == x' = 1", `Next == x' = 1 /\ x' = 1`},
 		{"recursion", "Next == x' = 1", "Next == Next"},
+		{"unused recursion", "P == TRUE", "Unused(y) == Unused(y)\nP == TRUE"},
+		{"state argument in assumption", "P == TRUE", "Keep(y) == TRUE\nASSUME Keep(x)\nP == TRUE"},
 		{"ambiguous CASE", "Next == x' = 1", "Next == x' = CASE TRUE -> 0 [] TRUE -> 1"},
 		{"CASE without a branch", "Next == x' = 1", "Next == x' = CASE FALSE -> 0"},
 		{"CASE only OTHER", "P == TRUE", "P == CASE OTHER -> TRUE"},
@@ -322,10 +617,14 @@ P == TRUE`
 		{"reserved action alias", "P == TRUE", "ACTIONS == TRUE\nP == TRUE"},
 		{"reserved temporal alias", "P == TRUE", "TEMPORALS == TRUE\nP == TRUE"},
 		{"identifier without a letter", "P == TRUE", "___ == TRUE\nP == TRUE"},
-		{"predefined String", "P == TRUE", "String == TRUE\nP == TRUE"},
+		{"predefined STRING", "P == TRUE", "STRING == TRUE\nP == TRUE"},
+		{"predefined local", "P == TRUE", "P == LET STRING == TRUE IN STRING"},
 		{"unused unknown operator", "P == TRUE", "Unused == Missing\nP == TRUE"},
 		{"unused temporal action", "P == TRUE", "Unused == <>(x' = 0)\nP == TRUE"},
 		{"forward operator reference", "P == TRUE", "A == B\nB == TRUE\nP == TRUE"},
+		{"forward action subscript", "_vars", "_later\nlater == vars"},
+		{"unused unknown subscript", "P == TRUE", "Unused == [][Next]_ghost\nP == TRUE"},
+		{"unused nonvariable subscript", "P == TRUE", "Unused == [][Next]_Init\nP == TRUE"},
 		{"unused duplicate field", "P == TRUE", "Unused == [a |-> 1, a |-> 2]\nP == TRUE"},
 		{"state sort change", "Next == x' = 1", "Next == x' = TRUE"},
 		{"old value outside update", "P == TRUE", "P == @ = 0"},
@@ -343,16 +642,11 @@ P == TRUE`
 				source = strings.ReplaceAll(source, "Next == x' = 1", "Next == x' = x + 1")
 			}
 			source = strings.Replace(source, tc.old, tc.next, 1)
-			r := model(t, source, "SPECIFICATION Spec\nINVARIANT P")
-			if r.Status != "not_checked" || r.Error == "" {
-				t.Fatalf("invalid specification was accepted: %+v", r)
-			}
+			requireRejected(t, source, "SPECIFICATION Spec\nINVARIANT P")
 		})
 	}
-	for _, cfg := range []string{"SPECIFICATION Spec", "SPECIFICATION Spec\nCONSTRAINT P\nINVARIANT P", "SPECIFICATION Spec\nPROPERTY P"} {
-		if r := model(t, scalar(base), cfg); r.Status != "not_checked" {
-			t.Fatalf("unsupported config accepted: %+v", r)
-		}
+	for _, cfg := range []string{"SPECIFICATION Spec", "SPECIFICATION Spec\nPROPERTY P"} {
+		requireRejected(t, scalar(base), cfg)
 	}
 	for _, extra := range [][]string{{"-max-states", "1"}, {"-max-transitions", "1"}, {"-max-values", "0"}, {"-max-steps", "1"}, {"-unknown"}} {
 		if r := model(t, scalar(base), "SPECIFICATION Spec\nINVARIANT P", extra...); r.Status != "not_checked" {
@@ -362,6 +656,150 @@ P == TRUE`
 	for _, source := range []string{"", "(* ---- MODULE Fake ---- *)\n====", "---- MODULE Bad ----\n(* unclosed", scalar("Init == x = (\n")} {
 		if r := model(t, source, "SPECIFICATION Spec\nINVARIANT P"); r.Status != "not_checked" {
 			t.Fatalf("malformed syntax accepted: %+v", r)
+		}
+	}
+}
+
+func TestSpecificationDepth(t *testing.T) {
+	const config = "SPECIFICATION Spec\nINVARIANT P"
+	// Moving fairness into the middle of the chain must preserve its depth.
+	for _, split := range []int{0, 63} {
+		t.Run(fmt.Sprintf("fairness_at_%d", split), func(t *testing.T) {
+			var b strings.Builder
+			fmt.Fprintln(&b, `Init == x = 0
+Next == UNCHANGED x
+P == x = 0`)
+			for i := 0; i < 128; i++ {
+				body := `Init /\ [][Next]_vars`
+				if i > 0 {
+					body = fmt.Sprintf("Layer%d", i-1)
+				}
+				if i == split {
+					body += ` /\ WF_vars(Next)`
+				}
+				fmt.Fprintf(&b, "Layer%d == %s\n", i, body)
+			}
+			// Spec and Layer126 through Layer0 use exactly 128 definitions.
+			if r := model(t, scalar(b.String()+"Spec == Layer126"), config); r.Status != "ok" {
+				t.Fatalf("depth 128: %+v", r)
+			}
+			requireRejected(t, scalar(b.String()+"Spec == Layer127"), config)
+		})
+	}
+}
+
+func TestTemporalAliasDepth(t *testing.T) {
+	const config = "SPECIFICATION Spec\nPROPERTY Live"
+	var b strings.Builder
+	fmt.Fprintln(&b, `Init == x = 0
+Next == UNCHANGED x
+Base == Init /\ [][Next]_vars
+Fair0 == WF_vars(Next)
+Goal0 == <> (x = 0)`)
+	for i := 1; i < 128; i++ {
+		fmt.Fprintf(&b, "Fair%d == Fair%d\nGoal%d == Goal%d\n", i, i-1, i, i-1)
+	}
+	source := func(fair, goal int) string {
+		return scalar(b.String() + fmt.Sprintf(`Spec == Base /\ Fair%d
+Live == [](TRUE => Goal%d)`, fair, goal))
+	}
+	// Expanding Base must not spend any of the depth available to Fair.
+	if r := model(t, source(126, 126), config); r.Status != "ok" {
+		t.Fatalf("depth 128 on both paths: %+v", r)
+	}
+	requireRejected(t, source(127, 126), config)
+	requireRejected(t, source(126, 127), config)
+}
+
+func TestStatePredicateDepth(t *testing.T) {
+	var b strings.Builder
+	fmt.Fprintln(&b, `Init == x = 0
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_vars
+P0 == x = 0`)
+	for i := 1; i < 128; i++ {
+		fmt.Fprintf(&b, "P%d == P%d\n", i, i-1)
+	}
+	// Whole adds a call even though its body ends the chain of simple aliases.
+	source := scalar(b.String() + `Whole == P127 /\ TRUE
+Always == []P127
+Eventually == <>P127
+Recurrent == []<>P127
+Response == [](P127 => <>P127)
+DeepAlways == []Whole
+DeepEventually == <>Whole`)
+	const spec = "SPECIFICATION Spec\n"
+	t.Run("at limit", func(t *testing.T) {
+		r := model(t, source, spec+"INVARIANT P127\nPROPERTIES Always Eventually Recurrent Response")
+		if r.Status != "ok" || len(r.Checked) != 5 {
+			t.Fatalf("depth 128: %+v", r)
+		}
+	})
+	for _, check := range []string{"INVARIANT Whole", "PROPERTY DeepAlways", "PROPERTY DeepEventually"} {
+		t.Run(check, func(t *testing.T) {
+			r := requireRejected(t, source, spec+check)
+			if !strings.Contains(r.Error, "depth exceeds 128") {
+				t.Fatalf("expected the depth limit: %+v", r)
+			}
+		})
+	}
+}
+
+func predicateChain() string {
+	var b strings.Builder
+	fmt.Fprintln(&b, "P0(y) == x = y")
+	for i := 1; i <= 128; i++ {
+		fmt.Fprintf(&b, "P%d(y) == P%d(y)\n", i, i-1)
+	}
+	return b.String()
+}
+
+func TestParameterizedCallDepth(t *testing.T) {
+	base := `Spec == (x = 0) /\ [][UNCHANGED x]_vars
+` + predicateChain()
+	const config = "SPECIFICATION Spec\nPROPERTY Live"
+	for _, order := range []string{"Unused == P10(0)\n%s", "%s\nUnused == P10(0)"} {
+		// A prior call with a constant argument must not affect admission.
+		source := func(live string) string {
+			return scalar(base + fmt.Sprintf(order, "Live == []"+live))
+		}
+		if r := model(t, source("P127(0)"), config); r.Status != "ok" {
+			t.Errorf("%q at depth 128: %+v", order, r)
+		}
+		if r := model(t, source("P127(1)"), config); r.Status != "violation" || r.Counterexample == nil {
+			t.Errorf("%q missing counterexample: %+v", order, r)
+		}
+		r := requireRejected(t, source("P128(0)"), config)
+		if !strings.Contains(r.Error, "depth exceeds 128") {
+			t.Errorf("%q at depth 129: %+v", order, r)
+		}
+	}
+}
+
+func TestGuardLimits(t *testing.T) {
+	const config = "SPECIFICATION Spec\nINVARIANT P"
+	base := predicateChain() + `Init == x = 0
+P == x = 0
+Next == `
+	source := func(guards string) string {
+		return scalar(base + guards + ` /\ (x' = 0)
+Spec == Init /\ [][Next]_vars`)
+	}
+	for _, tc := range []struct{ at, over, want string }{
+		{`x \in 0..2`, `x \in 0..3`, "range enumeration bound exceeded"},
+		// Next counts as one call before the predicate chain.
+		{"P126(0) = TRUE", "P127(0) = TRUE", "depth exceeds 128"},
+	} {
+		if r := model(t, source(tc.at+` /\ x = 1`), config, "-max-values", "3"); r.Status != "ok" || !r.Complete {
+			t.Errorf("%s at limit: %+v", tc.at, r)
+		}
+		for _, guards := range []string{tc.over + ` /\ x = 1`, `x = 1 /\ ` + tc.over} {
+			t.Run(guards, func(t *testing.T) {
+				r := requireRejected(t, source(guards), config, "-max-values", "3")
+				if r.Complete || !strings.Contains(r.Error, tc.want) {
+					t.Fatalf("expected %q: %+v", tc.want, r)
+				}
+			})
 		}
 	}
 }
@@ -488,48 +926,60 @@ func badFairWalk(edges [3][3]bool, labels [2][3][3]bool) bool {
 }
 
 func TestWeakFairnessAgainstWalkOracle(t *testing.T) {
+	// Each possible labeling of the first edge gives an independent
+	// group of 125 graphs. Keep at most five checker processes active.
+	for first := range 5 {
+		t.Run(fmt.Sprintf("first%d", first), func(t *testing.T) {
+			t.Parallel()
+			for code := first; code < 625; code += 5 {
+				checkFairGraph(t, code)
+			}
+		})
+	}
+}
+
+func checkFairGraph(t *testing.T, code int) {
+	t.Helper()
 	pairs := [][2]int{{0, 1}, {1, 0}, {0, 2}, {1, 2}}
-	for code := range 625 {
-		remaining := code
-		var edges [3][3]bool
-		var labels [2][3][3]bool
-		clauses := make([][]string, 3)
-		for _, pair := range pairs {
-			digit := remaining % 5
-			remaining /= 5
-			if digit == 0 {
-				continue
-			}
-			from, to := pair[0], pair[1]
-			edges[from][to] = true
-			term := fmt.Sprintf("(x = %d /\\ x' = %d)", from, to)
-			clauses[0] = append(clauses[0], term)
-			for action := range 2 {
-				if digit == 4 || digit == action+2 {
-					labels[action][from][to] = true
-					clauses[action+1] = append(clauses[action+1], term)
-				}
+	remaining := code
+	var edges [3][3]bool
+	var labels [2][3][3]bool
+	clauses := make([][]string, 3)
+	for _, pair := range pairs {
+		digit := remaining % 5
+		remaining /= 5
+		if digit == 0 {
+			continue
+		}
+		from, to := pair[0], pair[1]
+		edges[from][to] = true
+		term := fmt.Sprintf("(x = %d /\\ x' = %d)", from, to)
+		clauses[0] = append(clauses[0], term)
+		for action := range 2 {
+			if digit == 4 || digit == action+2 {
+				labels[action][from][to] = true
+				clauses[action+1] = append(clauses[action+1], term)
 			}
 		}
-		definitions := make([]string, 3)
-		for i, c := range clauses {
-			definitions[i] = "FALSE"
-			if len(c) > 0 {
-				definitions[i] = strings.Join(c, " \\/ ")
-			}
+	}
+	definitions := make([]string, 3)
+	for i, c := range clauses {
+		definitions[i] = "FALSE"
+		if len(c) > 0 {
+			definitions[i] = strings.Join(c, " \\/ ")
 		}
-		body := fmt.Sprintf("Init == x = 0\nNext == %s\nA == %s\nB == %s\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(A) /\\ WF_vars(B)\nP == <> (x = 2)", definitions[0], definitions[1], definitions[2])
-		r := model(t, scalar(body), "SPECIFICATION Spec\nPROPERTY P")
-		want := "ok"
-		if badFairWalk(edges, labels) {
-			want = "violation"
-		}
-		if r.Status != want {
-			t.Fatalf("graph %d: got %+v, want %s\n%s", code, r, want, body)
-		}
-		if r.Counterexample != nil {
-			verifyWalk(t, r, edges, labels)
-		}
+	}
+	body := fmt.Sprintf("Init == x = 0\nNext == %s\nA == %s\nB == %s\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(A) /\\ WF_vars(B)\nP == <> (x = 2)", definitions[0], definitions[1], definitions[2])
+	r := model(t, scalar(body), "SPECIFICATION Spec\nPROPERTY P")
+	want := "ok"
+	if badFairWalk(edges, labels) {
+		want = "violation"
+	}
+	if r.Status != want {
+		t.Fatalf("graph %d: got %+v, want %s\n%s", code, r, want, body)
+	}
+	if r.Counterexample != nil {
+		verifyWalk(t, r, edges, labels)
 	}
 }
 

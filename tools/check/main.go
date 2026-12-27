@@ -2,7 +2,7 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Command tempo-check exhaustively checks a constructive finite TLA+ fragment.
+// Command tempo-check analyzes finite residual tables and checks a finite TLA+ fragment.
 package main
 
 import (
@@ -35,6 +35,7 @@ func run(args []string) result {
 	bad := func(err error) result { return result{Status: "not_checked", Error: err.Error()} }
 	flags := flag.NewFlagSet("tempo-check", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	residual := flags.Bool("residual", false, "analyze a finite residual table")
 	config := flags.String("config", "", "configuration file")
 	proof := flags.String("proof", "", "write a Lean proof of successful finite-graph checks")
 	states := flags.Int("max-states", 50000, "maximum reachable states")
@@ -44,7 +45,10 @@ func run(args []string) result {
 	if err := flags.Parse(args); err != nil {
 		return bad(err)
 	}
-	if flags.NArg() != 1 || *config == "" {
+	if flags.NArg() != 1 || !*residual && *config == "" {
+		if *residual {
+			return bad(fmt.Errorf("usage: tempo-check -residual [limits] model.json"))
+		}
 		return bad(fmt.Errorf("usage: tempo-check -config model.cfg [-proof check.lean] [-max-states N] [-max-transitions N] [-max-values N] [-max-steps N] model.tla"))
 	}
 	if *states <= 0 || *transitions <= 0 || *values <= 0 || *steps <= 0 {
@@ -53,6 +57,17 @@ func run(args []string) result {
 	source, err := readSource(flags.Arg(0))
 	if err != nil {
 		return bad(err)
+	}
+	limits := bounds{states: *states, transitions: *transitions, values: *values, steps: *steps}
+	if *residual {
+		if *config != "" || *proof != "" {
+			return bad(fmt.Errorf("-config and -proof apply only to TLA+ models"))
+		}
+		r, err := analyze(source, limits)
+		if err != nil {
+			return bad(err)
+		}
+		return r
 	}
 	m, err := parseModule(source)
 	if err != nil {
@@ -67,7 +82,7 @@ func run(args []string) result {
 	if err != nil {
 		return bad(err)
 	}
-	r := check(m, c, bounds{states: *states, transitions: *transitions, values: *values, steps: *steps}, *proof != "")
+	r := check(m, c, limits, *proof != "")
 	if r.Status == "ok" && *proof != "" {
 		configHash := sha256.Sum256([]byte(source))
 		if err := r.proof.write(*proof, moduleHash, configHash); err != nil {

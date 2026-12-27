@@ -112,21 +112,7 @@ func TestLifetimeCorrespondence(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
-	defer stop()
-	checker := filepath.Join(dir, "check")
-	build := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-race", "-o", checker, ".")
-	build.Dir = "tools/check"
-	build.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build checker: %v\n%s", err, output)
-	}
-	command := exec.CommandContext(ctx, checker, "-config", configPath, modelPath)
-	command.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("Go/TLA+ correspondence: %v\n%s", err, output)
-	}
+	output := buildChecker(t).run(t, 0, "-config", configPath, modelPath)
 	var result struct {
 		Status   string
 		Complete bool
@@ -139,4 +125,33 @@ func TestLifetimeCorrespondence(t *testing.T) {
 	if result.Status != "ok" || !result.Complete || result.States != 1 || !slices.Equal(result.Checked, checks) {
 		t.Fatalf("incomplete Go/TLA+ correspondence:\n%s", output)
 	}
+}
+
+type checker string
+
+func buildChecker(t *testing.T) checker {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
+	defer stop()
+	path := filepath.Join(t.TempDir(), "check")
+	build := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-race", "-o", path, ".")
+	build.Dir = "tools/check"
+	build.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build checker: %v\n%s", err, output)
+	}
+	return checker(path)
+}
+
+func (c checker) run(t *testing.T, want int, args ...string) []byte {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 60*time.Second)
+	defer stop()
+	command := exec.CommandContext(ctx, string(c), args...)
+	command.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+	output, err := command.CombinedOutput()
+	if command.ProcessState == nil || command.ProcessState.ExitCode() != want {
+		t.Fatalf("checker %v: %v, want exit %d\n%s", args, err, want, output)
+	}
+	return output
 }

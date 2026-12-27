@@ -7,7 +7,6 @@ package main
 import (
 	"fmt"
 	"slices"
-	"strings"
 )
 
 type propertyKind uint8
@@ -37,36 +36,32 @@ func conjunction(a, b *node) *node {
 	return &node{op: "binary", text: "/\\", args: []*node{a, b}}
 }
 
-func (m *module) expand(n *node, stack []string) (*node, error) {
-	for {
-		if n.op == "group" {
-			n = n.args[0]
-			continue
-		}
-		if n.op != "name" {
-			return n, nil
-		}
+// Count temporal aliases along each path until evaluation takes over.
+func (m *module) expand(n *node, depth int) (*node, int, error) {
+	n = n.ungroup()
+	for n.op == "name" {
 		d, ok := m.defs[n.text]
 		if !ok {
-			return n, nil
+			break
 		}
-		if len(d.params) != 0 || slices.Contains(stack, n.text) || len(stack) >= 128 {
-			return nil, fmt.Errorf("invalid or recursive specification alias %s", n.text)
+		if len(d.params) != 0 {
+			return nil, 0, fmt.Errorf("invalid specification alias %s", n.text)
 		}
-		stack = append(stack, n.text)
-		n = d.body
+		if err := checkOperatorDepth(depth, n.text); err != nil {
+			return nil, 0, err
+		}
+		depth++
+		n = d.body.ungroup()
 	}
+	return n, depth, nil
 }
 
 func (m *module) specification(c *configuration) (*specification, error) {
 	s := &specification{}
 	root := &node{op: "name", text: c.spec}
-	if _, err := m.level(root, nil, nil); err != nil {
-		return nil, err
-	}
-	var collect func(*node) error
-	collect = func(n *node) error {
-		l, err := m.level(n, nil, nil)
+	var collect func(*node, int) error
+	collect = func(n *node, depth int) error {
+		l, err := m.level(n, nil)
 		if err != nil {
 			return err
 		}
@@ -74,18 +69,18 @@ func (m *module) specification(c *configuration) (*specification, error) {
 			s.initial = conjunction(s.initial, n)
 			return nil
 		}
-		n, err = m.expand(n, nil)
+		n, depth, err = m.expand(n, depth)
 		if err != nil {
 			return err
 		}
 		switch {
 		case n.op == "binary" && n.text == "/\\":
-			if err := collect(n.args[0]); err != nil {
+			if err := collect(n.args[0], depth); err != nil {
 				return err
 			}
-			return collect(n.args[1])
+			return collect(n.args[1], depth)
 		case n.op == "[]":
-			a, err := m.expand(n.args[0], nil)
+			a, _, err := m.expand(n.args[0], depth)
 			if err != nil {
 				return err
 			}
@@ -100,8 +95,8 @@ func (m *module) specification(c *configuration) (*specification, error) {
 			}
 			s.next = a.args[0]
 			return nil
-		case n.op == "call" && strings.HasPrefix(n.text, "WF_"):
-			if err := m.fullSubscript(strings.TrimPrefix(n.text, "WF_")); err != nil {
+		case n.op == "WF_":
+			if err := m.fullSubscript(n.text); err != nil {
 				return err
 			}
 			s.fairness = append(s.fairness, n.args[0])
@@ -110,7 +105,7 @@ func (m *module) specification(c *configuration) (*specification, error) {
 			return fmt.Errorf("unsupported specification; expected Init /\\ [][Next]_vars and optional WF_vars actions")
 		}
 	}
-	if err := collect(root); err != nil {
+	if err := collect(root, 0); err != nil {
 		return nil, err
 	}
 	if s.initial == nil || s.next == nil {
@@ -118,7 +113,7 @@ func (m *module) specification(c *configuration) (*specification, error) {
 	}
 	for _, name := range c.invariants {
 		n := &node{op: "name", text: name}
-		l, err := m.level(n, nil, nil)
+		l, err := m.level(n, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -129,14 +124,14 @@ func (m *module) specification(c *configuration) (*specification, error) {
 	}
 	for _, name := range c.properties {
 		n := &node{op: "name", text: name}
-		if _, err := m.level(n, nil, nil); err != nil {
+		if _, err := m.level(n, nil); err != nil {
 			return nil, err
 		}
-		n, err := m.expand(n, nil)
+		n, depth, err := m.expand(n, 0)
 		if err != nil {
 			return nil, err
 		}
-		p, err := m.temporalProperty(name, n)
+		p, err := m.temporalProperty(name, n, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -145,7 +140,7 @@ func (m *module) specification(c *configuration) (*specification, error) {
 	return s, nil
 }
 
-func (m *module) temporalProperty(name string, n *node) (property, error) {
+func (m *module) temporalProperty(name string, n *node, depth int) (property, error) {
 	p := property{name: name}
 	unsupported := func() (property, error) {
 		return p, fmt.Errorf("property %s must be []P, <>P, []<>P, or [](P => <>Q) for state predicates", name)
@@ -153,16 +148,14 @@ func (m *module) temporalProperty(name string, n *node) (property, error) {
 	if n.op != "<>" && n.op != "[]" {
 		return unsupported()
 	}
-	inner, err := m.expand(n.args[0], nil)
-	if err != nil {
-		return p, err
-	}
-	level, err := m.level(inner, nil, nil)
+	// Keep state predicates intact. Their aliases count on the evaluator's stack.
+	operand := n.args[0]
+	level, err := m.level(operand, nil)
 	if err != nil {
 		return p, err
 	}
 	if level <= 1 {
-		p.predicate = inner
+		p.predicate = operand
 		if n.op == "<>" {
 			p.kind = eventualProperty
 		}
@@ -171,11 +164,15 @@ func (m *module) temporalProperty(name string, n *node) (property, error) {
 	if n.op != "[]" {
 		return unsupported()
 	}
+	inner, depth, err := m.expand(operand, depth)
+	if err != nil {
+		return p, err
+	}
 	switch {
 	case inner.op == "<>":
 		p.kind, p.predicate = recurrenceProperty, inner.args[0]
 	case inner.op == "binary" && inner.text == "=>":
-		goal, err := m.expand(inner.args[1], nil)
+		goal, _, err := m.expand(inner.args[1], depth)
 		if err != nil {
 			return p, err
 		}
@@ -190,7 +187,7 @@ func (m *module) temporalProperty(name string, n *node) (property, error) {
 		if predicate == nil {
 			continue
 		}
-		level, err := m.level(predicate, nil, nil)
+		level, err := m.level(predicate, nil)
 		if err != nil {
 			return p, err
 		}
@@ -219,7 +216,7 @@ func configure(m *module, c *configuration, b bounds) (*evaluator, error) {
 		if err := closed.module.bindings(n, map[string]bool{}); err != nil {
 			return nil, err
 		}
-		if _, err := closed.module.level(n, nil, nil); err != nil {
+		if _, err := closed.module.level(n, nil); err != nil {
 			return nil, err
 		}
 		v, err := closed.eval(n, context{})
@@ -233,7 +230,7 @@ func configure(m *module, c *configuration, b bounds) (*evaluator, error) {
 		e.constants[name] = v
 	}
 	for _, a := range m.assumes {
-		l, err := m.level(a, nil, nil)
+		l, err := m.level(a, nil)
 		if err != nil {
 			return nil, err
 		}

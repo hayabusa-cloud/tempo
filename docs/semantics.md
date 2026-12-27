@@ -18,6 +18,10 @@ This equivalence is the greatest observation-preserving relation closed under ev
 
 Include every relevant future operation before reducing state. If event-dependent return values matter, preserve them in the signature, such as through a response table or an explicitly recorded result. Identical current status flags alone do not establish equivalent futures.
 
+For finite tables, the [offline checker](../tools/check/residual.md) groups reachable states by current output, then refines each group by successor groups for every event. Round n gives equality through suffix length n. The first split yields a shortest distinguishing continuation for the chosen pair. Once a round makes no split, the partition equals behavioral equivalence.
+
+For an observer that misses some events, first check that every hidden event preserves its class and every pair of indistinguishable events has equivalent successors at each reachable state. These conditions are necessary and sufficient for the output to depend only on the projected history. They assume a total alphabet and an order-preserving projection. Model delivery and correlation explicitly before applying this test.
+
 ## Product
 
 `Both(left,right)` has state R×S and observations O×P:
@@ -31,6 +35,8 @@ Each component depends only on its own pure state and the explicit event. Produc
 
 Shared mutable state, hidden environmental reads, and effectful methods violate this product contract. Separately minimizing components against different operation alphabets does not establish correctness of their combination. Cancellation, application completion, target settlement, and loan return remain distinct when future behavior distinguishes them.
 
+Only pairs of classes reached by the same word contribute to the reachable product. Two flags set by the same event can have just two reachable pairs. Separate events that set one flag while leaving the other unchanged yield all four. More generally, the sizes multiply if each component can replay any of its histories while the other stays still.
+
 ## Exact State Changes
 
 A mapping f from M to N preserves behavior when, for all admitted states and events:
@@ -42,7 +48,9 @@ f(δM(r,e))  = δN(f(r),e)
 
 The Lean `Hom` structure records these equations. They preserve every finite observed continuation and the observations along any supplied infinite event stream. A live migration additionally needs resource-ownership and local-knowledge correspondence. It retains original temporal origins and deadlines, or supplies a justified clock translation. New operations can require information absent from the old summary.
 
-`Product.Parts` exposes its two concrete states. A caller can apply a justified mapping and reconstruct the product with `Both`; the method supplies no mapping proof or ownership transfer.
+`Product.Parts` exposes its two concrete states. A caller can apply a justified mapping and reconstruct the product with `Both`. The caller remains responsible for the mapping and any ownership transfer.
+
+Fix an existing deterministic state b and consider all reachable target classes above each b. The largest such count is the exact number of auxiliary values needed when the update can read b. Every distinction matters for some continuation. Conversely, number classes separately for each b, decode the old class, advance both machines and store the new local number. A separate component of `Both` has access to b only through the event. The [deadline table](../tools/check/residual.md#read-a-synthesized-observer) shows why this can increase the cost.
 
 ## Conditional Response
 
@@ -50,7 +58,11 @@ The Lean `Hom` structure records these equations. They preserve every finite obs
 
 `response_of_refinement` requires one admissible abstract run for each admissible concrete run, shared across all invocation identities. It maps each concrete admission to an abstract admission and reflects every corresponding future abstract response to a future concrete response. Abstract liveness then implies concrete liveness. Complete-run selection, silent physical steps, scheduling, and clock assumptions remain explicit realization obligations.
 
-`response_of_weakFair` proves service when pending work persists until the goal, enables the task throughout that interval, and each task occurrence delivers the goal. Fairness of individual owners does not imply service for an obligation moving forever between them. The service model makes that distinction executable.
+The [fair descent theorem](../proofs/README.md) gives a local proof rule. Assign each pending request a phase and a weakly fair task for that phase. Until the answer arrives, the request stays pending and the task stays enabled. Every unanswered step must either descend in a well-founded order or keep the same phase without a task occurrence.
+
+An unanswered request would eventually stay in one phase. Its task would then be continuously enabled and never occur, contradicting weak fairness. The order can have incomparable phases and need no finite bound on descent lengths.
+
+For one task, use a constant phase. For changing owners, use the pair of a natural rank and the owner, ordered by rank alone. Every handoff must decrease the rank. Without this condition an obligation can move forever while every owner remains weakly fair. The [service model](../spec/README.md) exercises both cases.
 
 ## Observation and Execution
 
@@ -72,8 +84,10 @@ Small value events avoid creating pointer-backed snapshots. When an event must c
 
 The [comparative benchmarks](../product_test.go) cover nested products, an eight-event request/loan history, and fresh pointer events. Every workload preserves the corresponding observations. The lifetime workloads emit an observation after each event; one iteration processes the whole history. The pointer workloads compare generic composition, concrete specialization through `Parts`/`Both`, and direct components. They do not assert a fixed allocation count or speedup across compilers.
 
+The [summary benchmarks](../summary_test.go) compare the product, direct steps and a compact representation on the same eight-event history. Each reports just completion and return after every step. The full lifetime benchmarks report additional fields and have a different cost per observation.
+
 ```sh
-GOWORK=off GOMAXPROCS=1 go test -timeout 120s -run '^$' -bench '^Benchmark(Nested|Lifetime|Pointer)' -benchmem -benchtime=100ms -count=10 -cpu=1 .
+GOWORK=off GOMAXPROCS=1 go test -timeout 120s -run '^$' -bench '^Benchmark(Direct|Product|Nested|Lifetime|Pointer|Summary)' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
 Inspect escape diagnostics and emitted code for the same build. Compare only equivalent events, observations and retained state; neither these pure workloads nor their timings establish execution-owner or physical-lifetime guarantees.

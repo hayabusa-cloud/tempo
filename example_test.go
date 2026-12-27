@@ -126,3 +126,92 @@ func ExampleProduct_Parts() {
 	fmt.Println(o.Left.Complete, o.Right.Settled, o.Right.Returned)
 	// Output: true true true
 }
+
+// Keep completion separately from the loan's three phases. Zero means
+// pending with an outstanding loan. Rejections are outside this observation.
+type summary uint8
+
+const (
+	completed summary = 1
+	settled   summary = 2
+	returned  summary = 4
+)
+
+func (s summary) Step(e event) summary {
+	switch e {
+	case complete:
+		s |= completed
+	case settle:
+		if s&returned == 0 {
+			s |= settled
+		}
+	case returnLoan:
+		if s&settled != 0 {
+			s = s&completed | returned
+		}
+	}
+	return s
+}
+
+func (s summary) Observe() tempo.Pair[bool, bool] {
+	return tempo.Pair[bool, bool]{Left: s&completed != 0, Right: s&returned != 0}
+}
+
+// A caller displaying just completion and return still needs the settlement
+// distinction. The same next event separates two currently equal answers.
+func ExampleResidual() {
+	var initial summary
+	before := initial.Step(complete)
+	after := before.Step(settle)
+	fmt.Println(before.Observe() == after.Observe())
+	fmt.Println(before.Step(returnLoan).Observe())
+	fmt.Println(after.Step(returnLoan).Observe())
+	// Output:
+	// true
+	// {true false}
+	// {true true}
+}
+
+const admit event = tick + 1
+
+type notice struct {
+	generation uint8
+	kind       event
+}
+
+type receipt struct {
+	generation uint8
+	released   bool
+}
+
+func (r receipt) Step(n notice) receipt {
+	switch n.kind {
+	case admit:
+		if r.released && r.generation == 0 && n.generation == 1 {
+			return receipt{generation: 1}
+		}
+	case settle:
+		if r.generation == n.generation {
+			r.released = true
+		}
+	}
+	return r
+}
+
+func (r receipt) Observe() bool { return r.released }
+
+// This example reuses one slot once. A tick represents elapsed time
+// without a notification. Only the matching settlement releases a loan.
+func ExampleResidual_generation() {
+	var r receipt
+	old := notice{0, settle}
+	r = r.Step(old).Step(notice{1, admit})
+	r = r.Step(notice{1, tick}).Step(old) // delayed duplicate
+	fmt.Println(r.Observe())
+	current := notice{1, settle}
+	r = r.Step(current).Step(current)
+	fmt.Println(r.Observe())
+	// Output:
+	// false
+	// true
+}

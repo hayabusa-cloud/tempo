@@ -18,9 +18,37 @@ type assignment struct {
 	expression expression
 	choose     bool
 }
+type guard struct {
+	expression
+	bind *value // A deferred argument binds its value instead of testing it.
+}
 type alternative struct {
 	assignments []assignment
-	guards      []expression
+	guards      []guard
+}
+
+func predicateGuard(n *node, c context) []alternative {
+	g := guard{expression: expression{n, c}}
+	return []alternative{{guards: []guard{g}}}
+}
+
+func (e *evaluator) conjoin(left, right []alternative) ([]alternative, error) {
+	if len(right) > 0 && len(left) > e.maxValues/len(right) {
+		return nil, fmt.Errorf("action alternative bound exceeded")
+	}
+	var out []alternative
+	for _, a := range left {
+		for _, b := range right {
+			if len(a.assignments)+len(b.assignments)+len(a.guards)+len(b.guards) > e.maxValues {
+				return nil, fmt.Errorf("action clause bound exceeded")
+			}
+			out = append(out, alternative{
+				assignments: slices.Concat(a.assignments, b.assignments),
+				guards:      slices.Concat(a.guards, b.guards),
+			})
+		}
+	}
+	return out, nil
 }
 
 // Alternatives retain expressions until guards have been checked. Conjunction
@@ -29,8 +57,11 @@ func (e *evaluator) alternatives(n *node, c context, initial bool) ([]alternativ
 	if err := e.spend(); err != nil {
 		return nil, err
 	}
-	if len(c.stack) > 128 {
-		return nil, fmt.Errorf("action expansion depth exceeded")
+	// A choice that supplies assignments can read only what is already known.
+	// A predicate can wait until the complete candidate is available.
+	target, available := assignNext, 1
+	if initial {
+		target, available = assignInitial, 0
 	}
 	switch {
 	case n.op == "group":
@@ -38,11 +69,17 @@ func (e *evaluator) alternatives(n *node, c context, initial bool) ([]alternativ
 	case n.op == "name" || n.op == "call":
 		_, bound := c.locals[n.text]
 		if _, ok := e.module.defs[n.text]; ok && !bound {
-			body, local, err := e.call(n, c)
+			call, err := e.call(n, c, initial)
 			if err != nil {
 				return nil, err
 			}
-			return e.alternatives(body, local, initial)
+			// Expansion can expose a closed guard that disables the branch.
+			alts, err := e.alternatives(call.body, call.local, initial)
+			if err != nil || len(call.pending) == 0 {
+				return alts, err
+			}
+			// Bind outer arguments before any nested guard can read them.
+			return e.conjoin([]alternative{{guards: call.pending}}, alts)
 		}
 	case n.op == "binary" && (n.text == "/\\" || n.text == "\\/"):
 		left, err := e.alternatives(n.args[0], c, initial)
@@ -59,37 +96,15 @@ func (e *evaluator) alternatives(n *node, c context, initial bool) ([]alternativ
 			}
 			return append(left, right...), nil
 		}
-		if len(right) > 0 && len(left) > e.maxValues/len(right) {
-			return nil, fmt.Errorf("action alternative bound exceeded")
-		}
-		var out []alternative
-		for _, a := range left {
-			for _, b := range right {
-				if len(a.assignments)+len(b.assignments)+len(a.guards)+len(b.guards) > e.maxValues {
-					return nil, fmt.Errorf("action clause bound exceeded")
-				}
-				out = append(out, alternative{assignments: append(slices.Clone(a.assignments), b.assignments...), guards: append(slices.Clone(a.guards), b.guards...)})
-			}
-		}
-		return out, nil
+		return e.conjoin(left, right)
 	case n.op == "binary" && (n.text == "=" || n.text == "\\in"):
-		lhs := n.args[0]
-		for lhs.op == "group" {
-			lhs = lhs.args[0]
-		}
-		if slices.Contains(e.module.variables, lhs.text) && (initial && lhs.op == "name" || !initial && lhs.op == "prime") {
-			if _, shadowed := c.locals[lhs.text]; shadowed {
-				return nil, fmt.Errorf("assignment variable %s is shadowed", lhs.text)
-			}
+		if n.assigns&target != 0 {
+			lhs := n.args[0].ungroup()
 			level, err := e.module.expressionLevel(n.args[1], c)
 			if err != nil {
 				return nil, err
 			}
-			limit := 1
-			if initial {
-				limit = 0
-			}
-			if level > limit {
+			if level > available {
 				return nil, fmt.Errorf("assignment to %s depends on an initial or primed variable", lhs.text)
 			}
 			return []alternative{{assignments: []assignment{{name: lhs.text, expression: expression{n.args[1], c}, choose: n.text == "\\in"}}}}, nil
@@ -98,7 +113,7 @@ func (e *evaluator) alternatives(n *node, c context, initial bool) ([]alternativ
 		if initial {
 			return nil, fmt.Errorf("UNCHANGED is not an initial predicate")
 		}
-		names, err := e.module.variableList(n.args[0], nil)
+		names, err := e.module.variableList(n.args[0], 0)
 		if err != nil {
 			return nil, err
 		}
@@ -116,6 +131,9 @@ func (e *evaluator) alternatives(n *node, c context, initial bool) ([]alternativ
 			return nil, err
 		}
 		if initial && level > 0 {
+			if n.assigns&target == 0 {
+				return predicateGuard(n, c), nil
+			}
 			return nil, fmt.Errorf("initial quantifier domain depends on a state")
 		}
 		domain, err := e.eval(n.args[0], c)
@@ -143,11 +161,10 @@ func (e *evaluator) alternatives(n *node, c context, initial bool) ([]alternativ
 		if err != nil {
 			return nil, err
 		}
-		limit := 1
-		if initial {
-			limit = 0
-		}
-		if level > limit {
+		if level > available {
+			if n.assigns&target == 0 {
+				return predicateGuard(n, c), nil
+			}
 			return nil, fmt.Errorf("action IF guard depends on an unknown state")
 		}
 		v, err := e.eval(n.args[0], c)
@@ -167,14 +184,10 @@ func (e *evaluator) alternatives(n *node, c context, initial bool) ([]alternativ
 	if err != nil {
 		return nil, err
 	}
-	limit := 2
-	if initial {
-		limit = 1
-	}
-	if level > limit {
+	if level > available+1 {
 		return nil, fmt.Errorf("temporal expression in a state relation")
 	}
-	return []alternative{{guards: []expression{{n, c}}}}, nil
+	return predicateGuard(n, c), nil
 }
 
 func (e *evaluator) successors(n *node, before state, initial bool) ([]state, error) {
@@ -185,9 +198,8 @@ func (e *evaluator) successors(n *node, before state, initial bool) ([]state, er
 	unique := map[string]bool{}
 	var out []state
 	for _, a := range alts {
-		var post []expression
-		disabled := false
-		var guardError error
+		var post []guard
+		enabled := true
 		for _, g := range a.guards {
 			level, err := e.module.expressionLevel(g.node, g.context)
 			if err != nil {
@@ -202,22 +214,18 @@ func (e *evaluator) successors(n *node, before state, initial bool) ([]state, er
 				continue
 			}
 			v, err := e.eval(g.node, g.context)
-			if err == nil {
-				var yes bool
-				yes, err = v.truth()
-				if err == nil && !yes {
-					disabled = true
-				}
-			}
 			if err != nil {
-				guardError = err
+				return nil, err
 			}
+			yes, err := v.truth()
+			if err != nil {
+				return nil, err
+			}
+			// A false guard skips assignments. Other available guards can still fail.
+			enabled = enabled && yes
 		}
-		if disabled {
+		if !enabled {
 			continue
-		}
-		if guardError != nil {
-			return nil, guardError
 		}
 		choices := []state{{}}
 		assigned := map[string]bool{}
@@ -277,6 +285,10 @@ func (e *evaluator) successors(n *node, before state, initial bool) ([]state, er
 				v, err := e.eval(g.node, c)
 				if err != nil {
 					return nil, err
+				}
+				if g.bind != nil {
+					*g.bind = v
+					continue
 				}
 				yes, err := v.truth()
 				if err != nil {
