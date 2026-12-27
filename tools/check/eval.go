@@ -7,39 +7,55 @@ package main
 import (
 	"fmt"
 	"math/big"
-	"slices"
 	"strings"
 )
 
-func (e *evaluator) call(n *node, c context) (*node, context, error) {
+type invocation struct {
+	body    *node
+	local   context
+	pending []guard
+}
+
+func (e *evaluator) call(n *node, c context, initial bool) (invocation, error) {
 	d, ok := e.module.defs[n.text]
 	if !ok {
-		return nil, c, fmt.Errorf("line %d: unknown operator %s", n.line, n.text)
+		return invocation{}, fmt.Errorf("line %d: unknown operator %s", n.line, n.text)
 	}
 	if len(d.params) != len(n.args) {
-		return nil, c, fmt.Errorf("line %d: wrong arity for %s", n.line, n.text)
+		return invocation{}, fmt.Errorf("line %d: wrong arity for %s", n.line, n.text)
 	}
-	if slices.Contains(c.stack, n.text) || len(c.stack) >= 128 {
-		return nil, c, fmt.Errorf("recursive operator %s is outside the supported fragment", n.text)
+	if err := checkOperatorDepth(c.depth, n.text); err != nil {
+		return invocation{}, err
 	}
-	args := make([]value, len(n.args))
-	for i, a := range n.args {
+	// Arguments use the caller's scope. Only parameters enter the body.
+	var pending []guard
+	local := c
+	local.locals = make(map[string]binding, len(d.params))
+	for i, name := range d.params {
+		if _, ok := local.locals[name]; ok {
+			return invocation{}, fmt.Errorf("duplicate parameter %s", name)
+		}
+		a := n.args[i]
+		if initial {
+			level, err := e.module.expressionLevel(a, c)
+			if err != nil {
+				return invocation{}, err
+			}
+			if level > 0 {
+				slot := new(value)
+				local.locals[name] = binding{initial: slot}
+				pending = append(pending, guard{expression{a, c}, slot})
+				continue
+			}
+		}
 		v, err := e.eval(a, c)
 		if err != nil {
-			return nil, c, err
+			return invocation{}, err
 		}
-		args[i] = v
+		local.locals[name] = binding{value: v}
 	}
-	// Operator parameters are lexical; caller LET/quantifier bindings do not leak.
-	c.locals = map[string]value{}
-	for i, name := range d.params {
-		if _, ok := c.locals[name]; ok {
-			return nil, c, fmt.Errorf("duplicate parameter %s", name)
-		}
-		c.locals[name] = args[i]
-	}
-	c.stack = append(slices.Clone(c.stack), n.text)
-	return d.body, c, nil
+	local.depth++
+	return invocation{d.body, local, pending}, nil
 }
 
 func (e *evaluator) eval(n *node, c context) (value, error) {
@@ -84,8 +100,11 @@ func (e *evaluator) evaluate(n *node, c context) (value, error) {
 		}
 		return v, nil
 	case "name":
-		if v, ok := c.locals[n.text]; ok {
-			return v, nil
+		if b, ok := c.locals[n.text]; ok {
+			if b.initial != nil {
+				return *b.initial, nil
+			}
+			return b.value, nil
 		}
 		if v, ok := c.before[n.text]; ok {
 			return v, nil
@@ -107,11 +126,11 @@ func (e *evaluator) evaluate(n *node, c context) (value, error) {
 		}
 		fallthrough
 	case "call":
-		body, local, err := e.call(n, c)
+		call, err := e.call(n, c, false)
 		if err != nil {
 			return value{}, err
 		}
-		return e.eval(body, local)
+		return e.eval(call.body, call.local)
 	case "field":
 		v, err := get(0)
 		if err != nil {
@@ -151,11 +170,6 @@ func (e *evaluator) evaluate(n *node, c context) (value, error) {
 		}
 		out := base
 		for i, path := range n.names {
-			for _, prior := range n.names[:i] {
-				if path == prior || strings.HasPrefix(path, prior+".") || strings.HasPrefix(prior, path+".") {
-					return value{}, fmt.Errorf("overlapping EXCEPT paths are unsupported")
-				}
-			}
 			parts := strings.Split(path, ".")
 			old, err := getPath(base, parts)
 			if err != nil {

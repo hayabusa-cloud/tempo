@@ -69,12 +69,16 @@ func TestResponseAndRecurrence(t *testing.T) {
 }
 
 func TestService(t *testing.T) {
-	for _, tc := range []struct{ name, status, property string }{
-		{"Service", "ok", ""}, {"Owner", "violation", "Response"}, {"Starved", "violation", "Recurring"},
+	for _, tc := range []struct {
+		name, status, property string
+		edges                  int
+	}{
+		{"Service", "ok", "", 14}, {"Handoff", "ok", "", 13},
+		{"Owner", "violation", "Response", 14}, {"Starved", "violation", "Recurring", 14},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := invoke(t, "-config", "../../spec/"+tc.name+".cfg", "../../spec/Service.tla")
-			if r.Status != tc.status || r.States != 6 || r.Transitions != 14 || !r.Complete {
+			if r.Status != tc.status || r.States != 6 || r.Transitions != tc.edges || !r.Complete {
 				t.Fatalf("unexpected service result: %+v", r)
 			}
 			if tc.property != "" && (r.Counterexample == nil || r.Counterexample.Property != tc.property) {
@@ -127,78 +131,124 @@ func TestProofOutput(t *testing.T) {
 	if r := invoke(t, "-proof", filepath.Join(t.TempDir(), "missing", "Proof.lean"), "-config", "../../spec/Service.cfg", "../../spec/Service.tla"); r.Status != "not_checked" {
 		t.Fatalf("unwritable proof reported success: %+v", r)
 	}
-	for _, flags := range [][]string{nil, {"-max-states", "1"}} {
-		absent := filepath.Join(t.TempDir(), "Incomplete.lean")
-		r := model(t, scalar("Init == x = 0\nNext == x' = 1\nSpec == Init /\\ [][Next]_vars"),
-			"SPECIFICATION Spec", append([]string{"-proof", absent}, flags...)...)
-		if r.Status != "not_checked" || r.Proof != "" {
-			t.Fatalf("empty or incomplete check produced evidence: %+v", r)
-		}
-		if _, err := os.Stat(absent); !os.IsNotExist(err) {
-			t.Fatal("empty or incomplete check wrote a proof")
-		}
+
+	source := scalar(`Init == x = 0
+Next == x' = 1
+Spec == Init /\ [][Next]_vars
+P == TRUE`)
+	const config = "SPECIFICATION Spec\nINVARIANT P"
+	requireRejected(t, source, "SPECIFICATION Spec")
+	r = requireRejected(t, source, config, "-max-states", "1")
+	if r.Complete || r.States != 1 || !strings.Contains(r.Error, "state bound 1 exhausted") {
+		t.Fatalf("expected exhaustion after one state: %+v", r)
+	}
+
+	twoStates := filepath.Join(t.TempDir(), "TwoStates.lean")
+	r = model(t, source, config, "-max-states", "2", "-proof", twoStates)
+	if r.Status != "ok" || !r.Complete || r.States != 2 || r.Proof != twoStates {
+		t.Fatalf("expected a proof at the exact state bound: %+v", r)
+	}
+	if info, err := os.Stat(twoStates); err != nil || info.Size() == 0 {
+		t.Fatalf("expected a nonempty proof file, stat: %v", err)
 	}
 }
 
-// The full harness opts into kernel checks after building the local proof library.
-func TestKernelCertificates(t *testing.T) {
+// Each kernel test runs one Lean process. The harness discovers these
+// top-level tests with -test.list and gives each a separate timeout.
+func kernelPath(t *testing.T, name string) string {
+	t.Helper()
 	if os.Getenv("TEMPO_CHECK_LEAN") != "1" {
 		t.Skip("run ./verify.sh certificates for kernel validation")
 	}
+	return filepath.Join(t.TempDir(), name+".lean")
+}
+
+func checkKernel(t *testing.T, path, rejection string) {
+	t.Helper()
 	proofRoot, err := filepath.Abs("../../proofs")
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := func(t *testing.T, path string, valid bool) {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, filepath.Join(proofRoot, "run.sh"), "lake", "env", "lean", path)
-		cmd.Dir = proofRoot
-		cmd.WaitDelay = time.Second
-		out, err := cmd.CombinedOutput()
-		if ctx.Err() != nil || (err == nil) != valid {
-			t.Fatalf("kernel result: %v\n%s", err, out)
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	// The harness has already built the standalone Tempo library. Load
+	// it directly so each artifact needs only one Lean invocation.
+	cmd := exec.CommandContext(ctx, filepath.Join(proofRoot, "run.sh"), "lean", path)
+	cmd.Env = append(os.Environ(), "LEAN_PATH="+filepath.Join(proofRoot, ".lake", "build", "lib", "lean"))
+	cmd.Dir = proofRoot
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if rejection == "" {
+		if err != nil {
+			t.Fatalf("kernel check: %v\n%s", err, out)
 		}
-		if !valid && !strings.Contains(string(out), "error:") {
-			t.Fatalf("expected proof rejection, not a process failure: %s", out)
-		}
+		return
 	}
-	for _, tc := range []struct{ config, module string }{{"Progress", "Lifetime"}, {"Service", "Service"}} {
-		t.Run(tc.config, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), tc.config+".lean")
-			if r := invoke(t, "-proof", path, "-config", "../../spec/"+tc.config+".cfg", "../../spec/"+tc.module+".tla"); r.Status != "ok" {
-				t.Fatal(r)
-			}
-			check(t, path, true)
-		})
+	exit, ok := err.(*exec.ExitError)
+	if ctx.Err() != nil || !ok || exit.ExitCode() != 1 || !strings.Contains(string(out), rejection) {
+		t.Fatalf("expected %q, got %v\n%s", rejection, err, out)
 	}
-	path := filepath.Join(t.TempDir(), "Control.lean")
+}
+
+func checkModelCertificate(t *testing.T, config, module string) {
+	t.Helper()
+	path := kernelPath(t, config)
+	if r := invoke(t, "-proof", path, "-config", "../../spec/"+config+".cfg", "../../spec/"+module+".tla"); r.Status != "ok" {
+		t.Fatal(r)
+	}
+	checkKernel(t, path, "")
+}
+
+func TestKernelCertificatesProgress(t *testing.T) { checkModelCertificate(t, "Progress", "Lifetime") }
+func TestKernelCertificatesService(t *testing.T)  { checkModelCertificate(t, "Service", "Service") }
+func TestKernelCertificatesHandoff(t *testing.T)  { checkModelCertificate(t, "Handoff", "Service") }
+
+func controlCertificate(t *testing.T) string {
+	t.Helper()
+	path := kernelPath(t, "Control")
 	const body = "Init == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\nP == <>(x = 2)"
 	if r := model(t, scalar(body), "SPECIFICATION Spec\nPROPERTY P", "-proof", path); r.Status != "ok" {
 		t.Fatal(r)
 	}
-	check(t, path, true)
-	data, err := os.ReadFile(path)
+	return path
+}
+
+func TestKernelCertificatesValid(t *testing.T) {
+	checkKernel(t, controlCertificate(t), "")
+}
+
+func rejectControl(t *testing.T, old, replacement, rejection string) {
+	t.Helper()
+	data, err := os.ReadFile(controlCertificate(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mutation := range []struct{ name, old, replacement string }{
-		{"missing region", "region := fun i => (if i.val < 1 then true else (if i.val < 2 then true else false))", "region := fun _ => false"},
-		{"increasing rank", "rank := fun i => (if i.val < 1 then 1 else 0)", "rank := fun i => (if i.val < 1 then 0 else 1)"},
-		{"disabled blocker", "blocker := fun _ => 0", "blocker := fun _ => 7"},
-		{"assumed validity", "theorem valid_0 : certificate_0.Valid model := by\n  apply Tempo.of_checkFinite\n  decide +kernel", "axiom valid_0 : certificate_0.Valid model"},
-	} {
-		t.Run(mutation.name, func(t *testing.T) {
-			bad := strings.Replace(string(data), mutation.old, mutation.replacement, 1)
-			if bad == string(data) {
-				t.Fatalf("control did not alter the artifact: %s", mutation.old)
-			}
-			file := filepath.Join(t.TempDir(), "Invalid.lean")
-			if err := os.WriteFile(file, []byte(bad), 0600); err != nil {
-				t.Fatal(err)
-			}
-			check(t, file, false)
-		})
+	bad := strings.Replace(string(data), old, replacement, 1)
+	if bad == string(data) {
+		t.Fatalf("control did not alter the artifact: %s", old)
 	}
+	path := filepath.Join(t.TempDir(), "Invalid.lean")
+	if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkKernel(t, path, rejection)
+}
+
+const disproved = "error: Tactic `decide` proved that the proposition"
+
+func TestKernelCertificatesMissingRegion(t *testing.T) {
+	rejectControl(t, "region := fun i => (branch i.val 1 true (branch i.val 2 true false))", "region := fun _ => false", disproved)
+}
+
+func TestKernelCertificatesIncreasingRank(t *testing.T) {
+	rejectControl(t, "rank := fun i => (branch i.val 1 1 0)", "rank := fun i => (branch i.val 1 0 1)", disproved)
+}
+
+func TestKernelCertificatesDisabledBlocker(t *testing.T) {
+	rejectControl(t, "blocker := fun _ => 0", "blocker := fun _ => 7", disproved)
+}
+
+func TestKernelCertificatesAssumedValidity(t *testing.T) {
+	rejectControl(t, "theorem valid_0 : certificate_0.Valid model := by\n  apply Tempo.of_checkFinite\n  decide +kernel",
+		"axiom valid_0 : certificate_0.Valid model", "error: Unapproved axiom TempoCheck.valid_0")
 }

@@ -94,9 +94,9 @@ func leanBranches[T comparable](out io.Writer, index string, offset int, values 
 		return
 	}
 	mid := len(values) / 2
-	fmt.Fprintf(out, "(if %s < %d then ", index, offset+mid)
+	fmt.Fprintf(out, "(branch %s %d ", index, offset+mid)
 	leanBranches(out, index, offset, values[:mid], write)
-	fmt.Fprint(out, " else ")
+	fmt.Fprint(out, " ")
 	leanBranches(out, index, offset+mid, values[mid:], write)
 	fmt.Fprint(out, ")")
 }
@@ -123,6 +123,18 @@ func leanActions(out io.Writer, flags []bool) {
 	fmt.Fprint(out, "]")
 }
 
+func leanRow(out io.Writer, v *vertex) {
+	fmt.Fprint(out, "(")
+	leanList(out, v.edges, func(out io.Writer, ed edge) {
+		fmt.Fprintf(out, "(idx %d rfl, ", ed.to)
+		leanActions(out, ed.fair)
+		fmt.Fprint(out, ")")
+	})
+	fmt.Fprint(out, ", ")
+	leanActions(out, v.enabled)
+	fmt.Fprint(out, ")")
+}
+
 // write emits data and proofs for the exact explored graph. Kernel reduction
 // checks each certificate; source interpretation is a separate trust boundary.
 func (p *proofData) write(path string, moduleHash, configHash [32]byte) (err error) {
@@ -142,7 +154,8 @@ func (p *proofData) write(path string, moduleHash, configHash [32]byte) (err err
 		}
 	}()
 	out := bufio.NewWriter(file)
-	fmt.Fprintf(out, "import Tempo\nimport Lean\n\n-- Module SHA-256: %x\n-- Configuration SHA-256: %x\n", moduleHash, configHash)
+	fmt.Fprint(out, "import Tempo\nimport Lean.Elab.BuiltinEvalCommand\nimport Lean.Util.CollectAxioms\n\n")
+	fmt.Fprintf(out, "-- Module SHA-256: %x\n-- Configuration SHA-256: %x\n", moduleHash, configHash)
 	fmt.Fprint(out, "-- Claims concern this encoded graph, with fairness in specification order.\nset_option maxRecDepth 65536\nset_option maxHeartbeats 10000000\nnamespace TempoCheck\n\n")
 	n := len(p.graph.vertices)
 	for id, v := range p.graph.vertices {
@@ -152,39 +165,31 @@ func (p *proofData) write(path string, moduleHash, configHash [32]byte) (err err
 		}
 		fmt.Fprintf(out, "-- State %d: %s\n", id, data)
 	}
-	// Separate rows share edge data during kernel reduction.
-	rows := make([]int, n)
-	for id, v := range p.graph.vertices {
-		rows[id] = id
-		fmt.Fprintf(out, "def edges_%d : List (Fin %d × List Nat) := ", id, n)
-		leanList(out, v.edges, func(out io.Writer, ed edge) {
-			fmt.Fprintf(out, "(⟨%d, of_decide_eq_true rfl⟩, ", ed.to)
-			leanActions(out, ed.fair)
-			fmt.Fprint(out, ")")
-		})
-		fmt.Fprint(out, "\n")
-		fmt.Fprintf(out, "def enabled_%d : List Nat := ", id)
-		leanActions(out, v.enabled)
-		fmt.Fprint(out, "\n")
+	// Share one lookup for both projections. The kernel checks each index
+	// against n and reduces the tables without compiling executable code.
+	rows := make([]*vertex, n)
+	for id := range rows {
+		rows[id] = &p.graph.vertices[id]
 	}
-	fmt.Fprintf(out, "\ndef model : Tempo.Graph %d where\n  edges := ", n)
-	leanTable(out, rows, func(out io.Writer, id int) { fmt.Fprintf(out, "edges_%d", id) })
-	fmt.Fprint(out, "\n  enabled := ")
-	leanTable(out, rows, func(out io.Writer, id int) { fmt.Fprintf(out, "enabled_%d", id) })
-	fmt.Fprintf(out, "\n\ndef initial : List (Fin %d) := ", n)
-	leanList(out, p.graph.initial, func(out io.Writer, id int) { fmt.Fprintf(out, "⟨%d, by decide⟩", id) })
+	fmt.Fprint(out, "noncomputable def branch {α : Type} (i limit : Nat) (x y : α) : α := if i < limit then x else y\n")
+	fmt.Fprintf(out, "noncomputable def idx (i : Nat) (h : decide (i < %d) = true) : Fin %d := ⟨i, of_decide_eq_true h⟩\n", n, n)
+	fmt.Fprintf(out, "\nnoncomputable def rows : Fin %d → List (Fin %d × List Nat) × List Nat := ", n, n)
+	leanTable(out, rows, leanRow)
+	fmt.Fprintf(out, "\n\nnoncomputable def model : Tempo.Graph %d where\n  edges i := (rows i).1\n  enabled i := (rows i).2\n", n)
+	fmt.Fprintf(out, "\nnoncomputable def initial : List (Fin %d) := ", n)
+	leanList(out, p.graph.initial, func(out io.Writer, id int) { fmt.Fprintf(out, "idx %d rfl", id) })
 	fmt.Fprint(out, "\n\n")
 	for i, check := range p.checks {
-		fmt.Fprintf(out, "-- Property %q\ndef goal_%d : Fin %d → Bool := ", check.name, i, n)
+		fmt.Fprintf(out, "-- Property %q\nnoncomputable def goal_%d : Fin %d → Bool := ", check.name, i, n)
 		leanTable(out, check.holds, leanValue[bool])
 		fmt.Fprint(out, "\n")
 		if check.kind == invariantProperty {
 			fmt.Fprintf(out, "theorem check_%d : ∀ s, goal_%d s = true := by\n  apply Tempo.of_checkFinite\n  decide +kernel\n\n", i, i)
 			continue
 		}
-		fmt.Fprintf(out, "def seed_%d : Fin %d → Bool := ", i, n)
+		fmt.Fprintf(out, "noncomputable def seed_%d : Fin %d → Bool := ", i, n)
 		leanTable(out, check.seeds, leanValue[bool])
-		fmt.Fprintf(out, "\ndef certificate_%d : Tempo.Certificate %d where\n  seed := seed_%d\n  goal := goal_%d\n  region := ", i, n, i, i)
+		fmt.Fprintf(out, "\nnoncomputable def certificate_%d : Tempo.Certificate %d where\n  seed := seed_%d\n  goal := goal_%d\n  region := ", i, n, i, i)
 		leanTable(out, check.region, leanValue[bool])
 		fmt.Fprint(out, "\n  rank := ")
 		leanTable(out, check.rank, leanValue[int])

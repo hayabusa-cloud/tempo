@@ -8,4 +8,19 @@ Implement [`Residual`](residual.go) on a concrete, copyable state. Keep locks, l
 - Use [`Both`](product.go) when each component can step independently on the same event. Use `Parts` to recover the concrete states.
 - [Decide what to retain](agents/model-events.md) before reducing state. The caller owns I/O, scheduling, cancellation and resource release. Copying a state transfers no authority.
 
-From the module root, run `go test -run '^Example' -v .`. Measure [allocation and dispatch costs](README.md#cost) in your caller. See [verification](docs/verification.md) for repository checks.
+## Working with the stack
+
+Choose the roles your operation needs. Keep each resource and pending action with one owner.
+
+- [iox](https://code.hybscloud.com/iox) classifies the outcome after the caller accounts for any bytes transferred.
+- [kont](https://code.hybscloud.com/kont) holds the computation suspended for a reply.
+- [tempo](README.md) records what prior events imply for the next decision.
+- [cove](https://code.hybscloud.com/cove) checks current requirements before the owner acts.
+- [takt](https://code.hybscloud.com/takt) drives dispatch and routes completions.
+- [sess](https://code.hybscloud.com/sess) describes the next valid exchange with a peer.
+
+For complex tasks, use [Koto](https://code.hybscloud.com/Koto) to specify the design, prove essential properties and compile supported parts to Go.
+
+## Check the model
+
+From the module root, run `go test -timeout 120s -run '^Example' -v .`. Before dropping a field, [check the finite model](tools/check/residual.md) against the answers the caller needs. Measure [allocation and dispatch costs](README.md#cost) in your caller. See [verification](docs/verification.md) for repository checks.

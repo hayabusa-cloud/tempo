@@ -18,15 +18,18 @@ The positive configurations use deadline 2 and a clock bounded by 3. Terminal st
 | Configuration | Expected result | Meaning |
 |---------------|-----------------|---------|
 | `Service.cfg` | Pass | Weak fairness of admission, service, and retirement establishes repeated response and recurring answers |
+| `Handoff.cfg` | Pass | A pending request can move from owner 0 to owner 1 once. Weak fairness of each owner's service establishes response. |
 | `Owner.cfg` | Temporal counterexample | Repeated owner changes can starve service while each owner's task remains weakly fair |
 | `Starved.cfg` | Temporal counterexample | Without fairness, an infinite stuttering suffix need not answer |
 
-From the repository root, run all seven checks with the included [Go checker](../tools/check/README.md):
+In `RankedSpec`, each admission starts with owner 0. The rank `1 - owner` decreases on a move and otherwise stays fixed while pending. A new admission can renew the budget only after the previous request has been answered and retired. No admission or retirement fairness is assumed, so this configuration checks response to admitted work only.
+
+From the repository root, run all eight checks with the included [Go checker](../tools/check/README.md).
 
 ```sh
 ./verify.sh tla
 ```
 
-The harness requires the three positive checks to succeed and the four negative checks to return replayed counterexamples for their named properties. Unsupported input, resource exhaustion, and unrelated errors do not count as counterexamples. It installs nothing and builds the checker in a temporary directory. `./verify.sh certificates` additionally checks positive graph certificates with Lean and rejects corrupted evidence.
+The harness requires the four positive checks to succeed and the four negative checks to return replayed counterexamples for their named properties. Unsupported input, resource exhaustion, and unrelated errors do not count as counterexamples. It installs nothing and builds the checker in a temporary directory. `./verify.sh certificates` additionally checks positive graph certificates with Lean and rejects corrupted evidence.
 
 The files use ordinary TLA+ notation. The included checker implements the constructive finite fragment described in its documentation, including stuttering and weak fairness; it is not a full-language TLA+ implementation. See the official [model configuration guide](https://tla.msr-inria.inria.fr/tlatoolbox/doc/model/overview-page.html) for the distinction between invariants, temporal properties, and fairness assumptions.

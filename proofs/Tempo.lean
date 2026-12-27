@@ -276,59 +276,74 @@ theorem response_of_refinement {Concrete Abstract Identity : Type}
   obtain ⟨l, hkl, hl⟩ := live a ha q k hk
   exact reflect l hkl hl
 
+/-- A sequence that can only stay or descend eventually stays, even if the
+order has incomparable elements or no finite bound on descent lengths. -/
+theorem stabilizes_of_descent {P : Type u} {r : P → P → Prop} (wf : WellFounded r)
+    (phase : Nat → P) (start : Nat)
+    (step : ∀ n, start ≤ n → r (phase (n + 1)) (phase n) ∨ phase (n + 1) = phase n) :
+    ∃ k, start ≤ k ∧ ∀ n, k ≤ n → phase n = phase k := by
+  classical
+  suffices ∀ i, start ≤ i → ∃ k, start ≤ k ∧ ∀ n, k ≤ n → phase n = phase k from
+    this start (Nat.le_refl _)
+  intro i
+  induction i using (InvImage.wf phase wf).induction with
+  | h i ih =>
+    intro hi
+    by_cases drop : ∃ j, start ≤ j ∧ r (phase j) (phase i)
+    · obtain ⟨j, hj, lt⟩ := drop
+      exact ih j lt hj
+    refine ⟨i, hi, ?_⟩
+    intro n hn
+    induction hn with
+    | refl => rfl
+    | @step n hn eq =>
+      rcases step n (Nat.le_trans hi hn) with lt | same
+      · rw [eq] at lt
+        exact False.elim (drop ⟨n + 1, Nat.le_trans hi hn.step, lt⟩)
+      · exact same.trans eq
+
+/-- Each phase names a weakly fair task. While a request waits, its task
+is enabled. A change of phase or service must descend or answer the request. -/
+theorem response_of_fair_descent {P : Type u} {r : P → P → Prop} (wf : WellFounded r)
+    (pending goal : Nat → Prop) (phase : Nat → P) (enabled occurs : P → Nat → Prop)
+    (fair : ∀ p, WeakFair (enabled p) (occurs p))
+    (ready : ∀ n, pending n → ¬goal n → enabled (phase n) n)
+    (step : ∀ n, pending n → ¬goal n → ¬goal (n + 1) →
+      pending (n + 1) ∧ (r (phase (n + 1)) (phase n) ∨ phase (n + 1) = phase n) ∧
+      (phase (n + 1) = phase n → ¬occurs (phase n) n)) :
+    Response pending goal := by
+  intro start hp
+  apply Classical.byContradiction
+  intro absent
+  have miss (n) (hn : start ≤ n) : ¬goal n := fun g => absent ⟨n, hn, g⟩
+  have stays (n) (hn : start ≤ n) : pending n := by
+    induction hn with
+    | refl => exact hp
+    | @step n hn ih => exact (step n ih (miss n hn) (miss _ hn.step)).1
+  have next (n) (hn : start ≤ n) := step n (stays n hn) (miss n hn) (miss _ hn.step)
+  obtain ⟨k, hk, stable⟩ := stabilizes_of_descent wf phase start (fun n hn => (next n hn).2.1)
+  obtain ⟨n, hn, hit⟩ := fair (phase k) ⟨k, fun n hn => by
+    rw [← stable n hn]
+    exact ready n (stays n (Nat.le_trans hk hn)) (miss n (Nat.le_trans hk hn))⟩ k
+  rw [← stable n hn] at hit
+  exact (next n (Nat.le_trans hk hn)).2.2 ((stable _ hn.step).trans (stable n hn).symm) hit
+
 theorem response_of_weakFair (pending goal enabled occurs : Nat → Prop)
     (fair : WeakFair enabled occurs)
     (keep : ∀ n, pending n → ¬goal n → pending (n + 1))
     (available : ∀ n, pending n → ¬goal n → enabled n)
     (serve : ∀ n, pending n → ¬goal n → occurs n → goal (n + 1)) :
     Response pending goal := by
-  classical
-  intro start hp
-  apply Classical.byContradiction
-  intro absent
-  have noGoal : ∀ n, start ≤ n → ¬goal n := fun n hn hg => absent ⟨n, hn, hg⟩
-  have stays : ∀ d, pending (start + d) := by
-    intro d
-    induction d with
-    | zero => simpa using hp
-    | succ d ih => exact keep (start + d) ih (noGoal _ (by omega))
-  have allPending : ∀ n, start ≤ n → pending n := by
-    intro n hn
-    obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le hn
-    exact stays d
-  obtain ⟨n, hn, action⟩ := fair ⟨start, fun n hn =>
-    available n (allPending n hn) (noGoal n hn)⟩ start
-  exact noGoal (n + 1) (by omega) (serve n (allPending n hn) (noGoal n hn) action)
+  exact response_of_fair_descent Nat.lt_wfRel.wf pending goal (fun _ => 0)
+    (fun _ => enabled) (fun _ => occurs) (fun _ => fair) available
+    fun n hp hg miss => ⟨keep n hp hg, Or.inr rfl, fun _ hit => miss (serve n hp hg hit)⟩
 
 /-- A natural sequence with no increases eventually attains its least value. -/
 theorem rank_stabilizes (rank : Nat → Nat) (step : ∀ n, rank (n + 1) ≤ rank n) :
     ∃ n, ∀ m, n ≤ m → rank m = rank n := by
-  classical
-  have least : ∀ v, (∃ n, rank n = v) → ∃ n, ∀ m, rank n ≤ rank m := by
-    intro v
-    induction v using Nat.strongRecOn with
-    | ind v ih =>
-      rintro ⟨n, hn⟩
-      by_cases bound : ∀ m, rank n ≤ rank m
-      · exact ⟨n, bound⟩
-      · have smaller : ∃ m, rank m < rank n := by
-          apply Classical.byContradiction
-          intro none
-          apply bound
-          intro m
-          have notSmaller : ¬rank m < rank n := fun hm => none ⟨m, hm⟩
-          omega
-        obtain ⟨m, hm⟩ := smaller
-        exact ih (rank m) (by omega) ⟨m, rfl⟩
-  obtain ⟨n, minimal⟩ := least (rank 0) ⟨0, rfl⟩
-  refine ⟨n, ?_⟩
-  intro m order
-  apply Nat.le_antisymm ?_ (minimal m)
-  obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le order
-  clear order
-  induction d with
-  | zero => exact Nat.le_refl _
-  | succ d ih => exact Nat.le_trans (step (n + d)) ih
+  obtain ⟨k, _, stable⟩ := stabilizes_of_descent Nat.lt_wfRel.wf rank 0
+    (fun n _ => Nat.lt_or_eq_of_le (step n))
+  exact ⟨k, stable⟩
 
 /-- Boolean traversal checks every state without building nested quantified proofs. -/
 theorem of_checkFinite {n : Nat} (P : Fin n → Prop) [DecidablePred P]
@@ -374,45 +389,265 @@ def Certificate.Valid {n : Nat} (c : Certificate n) (g : Graph n) : Prop :=
 theorem Certificate.sound {n : Nat} (c : Certificate n) (g : Graph n)
     (valid : c.Valid g) (path : Nat → Fin n) (steps : g.Path path) (fair : g.Fair path) :
     Response (fun k => c.seed (path k) = true) (fun k => c.goal (path k) = true) := by
-  classical
-  intro start triggered
+  have live := response_of_fair_descent Nat.lt_wfRel.wf
+    (fun k => c.region (path k) = true) (fun k => c.goal (path k) = true)
+    (fun k => c.rank (path k))
+    (fun r k => c.blocker r ∈ g.enabled (path k))
+    (fun r k => g.Occurs (c.blocker r) (path k) (path (k + 1)))
+    (fun r => fair (c.blocker r)) (fun _ inside _ => ((valid _).2 inside).1) (by
+      intro k inside _ miss
+      have next := ((valid _).2 inside).2
+      obtain ⟨_, edge⟩ := steps k
+      obtain ⟨stay, le, _⟩ := next _ edge (Bool.eq_false_iff.mpr miss)
+      refine ⟨stay, Nat.lt_or_eq_of_le le, ?_⟩
+      rintro eq ⟨_, other, hit⟩
+      exact (next _ other (Bool.eq_false_iff.mpr miss)).2.2 eq hit)
+  intro k seed
+  by_cases done : c.goal (path k) = true
+  · exact ⟨k, Nat.le_refl _, done⟩
+  exact live k ((valid _).1 seed (Bool.eq_false_iff.mpr done))
+
+/-- A round refines the previous partition using the previous successor classes. -/
+def Depth (m : Model S E O) : Nat → S → S → Prop
+  | 0, x, y => m.observe x = m.observe y
+  | n + 1, x, y => Depth m n x y ∧ ∀ e, Depth m n (m.step x e) (m.step y e)
+
+theorem depth_exact (m : Model S E O) (n : Nat) (x y : S) :
+    Depth m n x y ↔ ∀ w : List E, w.length ≤ n →
+      m.observe (run m x w) = m.observe (run m y w) := by
+  induction n generalizing x y with
+  | zero =>
+    constructor
+    · intro h w hw
+      cases w with
+      | nil => exact h
+      | cons => simp at hw
+    · intro h
+      exact h [] (by simp)
+  | succ n ih =>
+    rw [Depth]
+    constructor
+    · rintro ⟨h, next⟩ w hw
+      cases w with
+      | nil => exact (ih x y).mp h [] (by simp)
+      | cons e w => exact (ih _ _).mp (next e) w (by simpa using hw)
+    · intro h
+      exact ⟨(ih _ _).mpr fun w hw => h w (by omega),
+        fun e => (ih _ _).mpr fun w hw => h (e :: w) (by simpa using hw)⟩
+
+theorem stable_exact (m : Model S E O) (n : Nat)
+    (stable : ∀ x y, Depth m n x y → Depth m (n + 1) x y) (x y : S) :
+    Depth m n x y ↔ Equivalent m x y := by
+  constructor
+  · apply equivalent_of_closed m (Depth m n)
+    · exact fun s t h => (depth_exact m n s t).mp h [] (by simp)
+    · exact fun s t h => (stable s t h).2
+  · exact fun h => (depth_exact m n x y).mpr fun w _ => h w
+
+/-- For a first split after depth n the shortest witness has length n + 1. -/
+theorem first_split (m : Model S E O) (n : Nat) (x y : S)
+    (same : Depth m n x y) (split : ¬Depth m (n + 1) x y) :
+    ∃ w : List E, w.length = n + 1 ∧ m.observe (run m x w) ≠ m.observe (run m y w) := by
   apply Classical.byContradiction
   intro absent
-  have noGoal : ∀ d, c.goal (path (start + d)) = false := by
-    intro d
-    cases h : c.goal (path (start + d))
-    · rfl
-    · exact False.elim (absent ⟨start + d, by omega, h⟩)
-  have inside : ∀ d, c.region (path (start + d)) = true := by
-    intro d
-    induction d with
-    | zero => exact (valid (path start)).1 triggered (noGoal 0)
-    | succ d ih =>
-      obtain ⟨actions, edge⟩ := steps (start + d)
-      exact ((valid _).2 ih).2 _ edge (noGoal (d + 1)) |>.1
-  have decreasing : ∀ d, c.rank (path (start + (d + 1))) ≤ c.rank (path (start + d)) := by
-    intro d
-    obtain ⟨actions, edge⟩ := steps (start + d)
-    exact (((valid _).2 (inside d)).2 _ edge (noGoal (d + 1))).2.1
-  obtain ⟨offset, stable⟩ := rank_stabilizes (fun d => c.rank (path (start + d))) decreasing
-  let j := c.blocker (c.rank (path (start + offset)))
-  have enabled : ∃ k, ∀ l, k ≤ l → j ∈ g.enabled (path l) := by
-    refine ⟨start + offset, ?_⟩
-    intro l hl
-    have h := ((valid _).2 (inside (l - start))).1
-    have eqRank := stable (l - start) (by omega)
-    simp only [Nat.add_sub_of_le (show start ≤ l by omega)] at h eqRank
-    rw [eqRank] at h
-    exact h
-  obtain ⟨l, hl, actions, edge, occurs⟩ := fair j enabled (start + offset)
-  have zeroRank := stable (l - start) (by omega)
-  have nextRank := stable (l + 1 - start) (by omega)
-  have inRegion := inside (l - start)
-  have away := noGoal (l + 1 - start)
-  simp only [Nat.add_sub_of_le (show start ≤ l by omega)] at zeroRank inRegion
-  simp only [Nat.add_sub_of_le (show start ≤ l + 1 by omega)] at nextRank away
-  have blocked := (((valid _).2 inRegion).2 (path (l + 1), actions) edge away).2.2
-    (nextRank.trans zeroRank.symm)
-  exact blocked (by simpa [j, zeroRank] using occurs)
+  apply split
+  apply (depth_exact m _ _ _).mpr
+  intro w hw
+  by_cases short : w.length ≤ n
+  · exact (depth_exact m n x y).mp same w short
+  · exact Classical.byContradiction fun ne => absent ⟨w, by omega, ne⟩
+
+/-- A visible letter is named by one representative raw event. -/
+theorem projected_exact (m : Model S E O) (s : S) (view : E → Option E)
+    (normal : ∀ e d, view e = some d → view d = some d) :
+    (∀ x y : List E, x.filterMap view = y.filterMap view →
+      m.observe (run m s x) = m.observe (run m s y)) ↔
+    ∀ (w : List E) (e : E), Equivalent m (m.step (run m s w) e)
+      (run m (run m s w) (view e).toList) := by
+  constructor
+  · intro h w e suffix
+    have eq : ((w ++ [e]) ++ suffix).filterMap view =
+        ((w ++ (view e).toList) ++ suffix).filterMap view := by
+      cases he : view e with
+      | none => simp [List.filterMap_append, he]
+      | some d => simp [List.filterMap_append, he, normal e d he]
+    simpa only [run_append, run_cons, run_nil] using h _ _ eq
+  · intro localStep
+    have norm (w pre : List E) : Equivalent m (run m (run m s pre) w)
+        (run m (run m s pre) (w.filterMap view)) := by
+      induction w generalizing pre with
+      | nil => exact equivalent_refl _ _
+      | cons e w ih =>
+        intro suffix
+        have rest := ih (pre ++ [e]) suffix
+        rw [run_append, run_cons, run_nil] at rest
+        have first := localStep pre e (w.filterMap view ++ suffix)
+        rw [run_append, run_append] at first
+        have word : (e :: w).filterMap view = (view e).toList ++ w.filterMap view := by
+          cases he : view e <;> simp [he]
+        rw [run_cons, word, run_append]
+        exact rest.trans first
+    intro x y h
+    have hx := equivalent_observe m (norm x [])
+    rw [h] at hx
+    exact hx.trans (equivalent_observe m (norm y [])).symm
+
+/-- Only pairs of classes reached by a common history occur in the product. -/
+theorem product_reachable (left : Model S E A) (right : Model T E B)
+    (s x : S) (t y : T) :
+    (∃ w, Equivalent (product left right) (run (product left right) (s,t) w) (x,y)) ↔
+    ∃ w, Equivalent left (run left s w) x ∧ Equivalent right (run right t w) y := by
+  simp only [run_product, equivalent_product]
+
+/-- Sufficient local words for reaching the full Cartesian product. -/
+theorem independent_words (left : Model S E A) (right : Model T E B)
+    (l r : E → E)
+    (ls : ∀ s e, left.step s (l e) = left.step s e)
+    (lt : ∀ t e, right.step t (l e) = t)
+    (rs : ∀ s e, left.step s (r e) = s)
+    (rt : ∀ t e, right.step t (r e) = right.step t e)
+    (s : S) (t : T) (u v : List E) :
+    run (product left right) (s,t) (u.map l ++ v.map r) = (run left s u, run right t v) := by
+  induction u generalizing s with
+  | cons e u ih =>
+    simpa [product, ls, lt] using ih (left.step s e)
+  | nil =>
+    simp only [List.map_nil, List.nil_append, run_nil]
+    induction v generalizing t with
+    | nil => rfl
+    | cons e v ih => simpa [product, rs, rt] using ih (right.step t e)
+
+
+/-- The label update sees the current base only through the event signal. -/
+def instrument {L : Type u} {H : Type w} (m : Model S E O) (base : S → B)
+    (signal : B → E → H) (update : L → E → H → L) : Model (S × L) E (B × L) where
+  observe p := (base p.1, p.2)
+  step p e := (m.step p.1 e, update p.2 e (signal (base p.1) e))
+
+/-- A decoder can recover the target answer after every input history. -/
+def Decodes {L : Type u} {H : Type w} (m : Model S E O) (base : S → B)
+    (signal : B → E → H) (update : L → E → H → L) (s : S) (l : L) : Prop :=
+  ∃ decode : B → L → O, ∀ w : List E,
+    let p := run (instrument m base signal update) (s, l) w
+    decode (base p.1) p.2 = m.observe p.1
+
+/-- A closed cover can have several labels per state. A base and label together
+must determine one future behavior. -/
+theorem auxiliary_exact {L : Type u} {H : Type w} (m : Model S E O) (base : S → B)
+    (signal : B → E → H) (update : L → E → H → L) (s : S) (l : L)
+    (closed : ∀ x y, base x = base y → ∀ e, base (m.step x e) = base (m.step y e)) :
+    Decodes m base signal update s l ↔
+    ∃ C : S → L → Prop, C s l ∧
+      (∀ x a, C x a → ∀ e, C (m.step x e) (update a e (signal (base x) e))) ∧
+      ∀ x y a, C x a → C y a → base x = base y → Equivalent m x y := by
+  classical
+  let p := instrument m base signal update
+  constructor
+  · rintro ⟨decode, ok⟩
+    let C := fun x a => ∃ w, run p (s, l) w = (x, a)
+    have next : ∀ x a, C x a → ∀ e, C (m.step x e) (update a e (signal (base x) e)) := by
+      rintro x a ⟨w, h⟩ e
+      exact ⟨w ++ [e], by rw [run_append, h]; rfl⟩
+    have val (x a) (h : C x a) : decode (base x) a = m.observe x := by
+      obtain ⟨w, hw⟩ := h
+      have hw' := ok w
+      change decode (base (run p (s, l) w).1) (run p (s, l) w).2 = m.observe (run p (s, l) w).1 at hw'
+      rw [hw] at hw'
+      exact hw'
+    refine ⟨C, ⟨[], rfl⟩, next, ?_⟩
+    intro x y a hx hy eq
+    apply equivalent_of_closed m (fun i j => base i = base j ∧ ∃ z, C i z ∧ C j z) _ _ ⟨eq, a, hx, hy⟩
+    · rintro i j ⟨e, z, hi, hj⟩
+      rw [← val i z hi, ← val j z hj, e]
+    · rintro i j ⟨h, z, hi, hj⟩ e
+      exact ⟨closed i j h e, _, next i z hi e, by rw [h]; exact next j z hj e⟩
+  · rintro ⟨C, init, step, sep⟩
+    let choose := fun (b : B) (a : L) =>
+      if h : ∃ x, C x a ∧ base x = b then m.observe h.choose else m.observe s
+    have decode (x a) (hx : C x a) : choose (base x) a = m.observe x := by
+      have h : ∃ y, C y a ∧ base y = base x := ⟨x, hx, rfl⟩
+      dsimp [choose]
+      rw [dite_eq_left h]
+      exact equivalent_observe m (sep _ _ a h.choose_spec.1 hx h.choose_spec.2)
+    have reach (q : S × L) (hq : C q.1 q.2) (w : List E) : C (run p q w).1 (run p q w).2 := by
+      induction w generalizing q with
+      | nil => exact hq
+      | cons e w ih => exact ih (p.step q e) (step _ _ hq e)
+    exact ⟨choose, fun w => decode _ _ (reach (s, l) init w)⟩
+
+/-- With access to the old base, labels suffice exactly when they can
+separate all distinct behaviors in each reachable fiber of the base. -/
+theorem full_information_exact (L : Type u) (m : Model S E O) (base : S → B) (s : S)
+    (closed : ∀ x y, base x = base y → ∀ e, base (m.step x e) = base (m.step y e)) :
+    (∃ (l : L) (update : L → E → B → L), Decodes m base (fun b _ => b) update s l) ↔
+    ∃ label : S → L, ∀ x y, (∃ u, run m s u = x) → (∃ v, run m s v = y) →
+      base x = base y → label x = label y → Equivalent m x y := by
+  classical
+  let reach := fun x => ∃ w, run m s w = x
+  constructor
+  · rintro ⟨l, update, h⟩
+    obtain ⟨C, init, step, sep⟩ := (auxiliary_exact _ _ _ _ _ _ closed).mp h
+    have covered (x) (hx : reach x) : ∃ a, C x a := by
+      obtain ⟨w, rfl⟩ := hx
+      suffices ∀ y a, C y a → ∃ b, C (run m y w) b from this s l init
+      induction w with
+      | nil => exact fun y a hy => ⟨a, hy⟩
+      | cons e w ih => exact fun y a hy => ih _ _ (step y a hy e)
+    let label := fun x => if hx : reach x then (covered x hx).choose else l
+    have good (x) (hx : reach x) : C x (label x) := by
+      unfold label
+      rw [dite_eq_left hx]
+      exact (covered x hx).choose_spec
+    refine ⟨label, ?_⟩
+    intro x y hx hy eq same
+    exact sep x y _ (good x hx) (same.symm ▸ good y hy) eq
+  · rintro ⟨label, sep⟩
+    let fiber := fun b a y => reach y ∧ base y = b ∧ label y = a
+    let pick := fun b a => if h : ∃ y, fiber b a y then h.choose else s
+    let update := fun a e b => label (m.step (pick b a) e)
+    refine ⟨label s, update, (auxiliary_exact _ _ _ _ _ _ closed).mpr ?_⟩
+    let C := fun x a => ∃ y, fiber (base x) a y ∧ Equivalent m x y
+    have rep (x a) (h : C x a) :
+        fiber (base x) a (pick (base x) a) ∧ Equivalent m x (pick (base x) a) := by
+      obtain ⟨y, hy, he⟩ := h
+      have ex : ∃ y, fiber (base x) a y := ⟨y, hy⟩
+      unfold pick
+      rw [dite_eq_left ex]
+      have hz := ex.choose_spec
+      exact ⟨hz, equivalent_trans m he (sep y _ hy.1 hz.1
+        (hy.2.1.trans hz.2.1.symm) (hy.2.2.trans hz.2.2.symm))⟩
+    refine ⟨C, ⟨s, ⟨⟨[], rfl⟩, rfl, rfl⟩, equivalent_refl m s⟩, ?_, ?_⟩
+    · intro x a hx e
+      obtain ⟨⟨⟨w, hw⟩, hb, _⟩, he⟩ := rep x a hx
+      refine ⟨m.step (pick (base x) a) e, ⟨⟨w ++ [e], ?_⟩, closed _ _ hb e, rfl⟩,
+        equivalent_step m he e⟩
+      rw [run_append, hw]
+      rfl
+    · intro x y a hx hy eq
+      have left := (rep x a hx).2
+      rw [eq] at left
+      exact equivalent_trans m left (equivalent_symm m (rep y a hy).2)
+
+/-- For one persistent request a decreasing handoff rank eventually fixes
+the responsible owner. Local weak fairness then supplies its response. -/
+theorem response_of_ranked_handoff {Owner : Type} (pending goal : Nat → Prop)
+    (owner : Nat → Owner) (rank : Nat → Nat) (enabled occurs : Owner → Nat → Prop)
+    (fair : ∀ i, WeakFair (enabled i) (occurs i))
+    (keep : ∀ n, pending n → ¬ goal n → pending (n + 1))
+    (noninc : ∀ n, pending n → ¬ goal n → rank (n + 1) ≤ rank n)
+    (moves : ∀ n, pending n → ¬ goal n → owner (n + 1) ≠ owner n → rank (n + 1) < rank n)
+    (ready : ∀ n, pending n → ¬ goal n → enabled (owner n) n)
+    (serve : ∀ n, pending n → ¬ goal n → occurs (owner n) n → goal (n + 1)) :
+    Response pending goal := by
+  apply response_of_fair_descent (InvImage.wf (Prod.fst : Nat × Owner → Nat) Nat.lt_wfRel.wf)
+    pending goal (fun n => (rank n, owner n)) (fun p => enabled p.2) (fun p => occurs p.2)
+    (fun p => fair p.2) ready
+  intro n hp hg miss
+  refine ⟨keep n hp hg, ?_, fun _ hit => miss (serve n hp hg hit)⟩
+  rcases Nat.lt_or_eq_of_le (noninc n hp hg) with lt | eq
+  · exact Or.inl lt
+  by_cases same : owner (n + 1) = owner n
+  · exact Or.inr (Prod.ext eq same)
+  · exact Or.inl (moves n hp hg same)
 
 end Tempo

@@ -50,13 +50,14 @@ jobs:
             go env GOOS GOARCH GOAMD64 GOARM64 CGO_ENABLED GOFLAGS
             uname -a
             printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
-            printf 'Parameters: -benchmem -benchtime=100ms -count=10 -cpu=1; GOMAXPROCS=1\n'
+            printf 'Parameters: -benchmem -benchtime=200ms -count=10 -cpu=1 GOMAXPROCS=1\n'
           } | tee "$report_dir/environment.txt"
-          go test -timeout 120s -run '^$' -bench '^Benchmark(Direct|Product)$' -benchmem -benchtime=100ms -count=10 -cpu=1 . 2>&1 | tee "$report_dir/raw.txt"
+          go test -timeout 120s -run '^$' -bench '^Benchmark(Direct|Product|Nested|Lifetime|Pointer|Summary)' -benchmem -benchtime=200ms -count=10 -cpu=1 . 2>&1 | tee "$report_dir/raw.txt"
 
       - name: Check complete samples
         run: |
-          for benchmark in BenchmarkDirect BenchmarkProduct; do
+          for benchmark in Benchmark{Direct,Product} Benchmark{Nested,Lifetime}{Direct,Product} \
+            BenchmarkPointer{Direct,Concrete,Product} BenchmarkSummary{Direct,Compact,Product}; do
             samples=$(awk -v expected="$benchmark" '
               $2 ~ /^[0-9]+$/ && / ns\/op/ && / B\/op/ && / allocs\/op/ {
                 name=$1
@@ -78,7 +79,7 @@ jobs:
           if [ -d "$report_dir" ]; then
             {
               printf '### Tempo benchmarks\n\n'
-              printf 'Direct and composed workloads; collection status does not establish a performance threshold.\n\n'
+              printf 'Direct, composed and compact states. Timings and allocations are measurements for this runner.\n\n'
               printf '```text\n'
               cat "$report_dir/environment.txt"
               cat "$report_dir/raw.txt"

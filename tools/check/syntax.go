@@ -6,9 +6,11 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type token struct {
@@ -16,16 +18,33 @@ type token struct {
 	line int
 }
 
+// A relation can supply assignments in Init, in an action, or in both.
+type assignmentMask uint8
+
+const (
+	assignInitial assignmentMask = 1 << iota
+	assignNext
+)
+
 type node struct {
 	op, text string
 	args     []*node
 	names    []string
 	line     int
+	assigns  assignmentMask
+}
+
+func (n *node) ungroup() *node {
+	for n.op == "group" {
+		n = n.args[0]
+	}
+	return n
 }
 
 type definition struct {
-	params []string
-	body   *node
+	params    []string
+	body      *node
+	baseLevel int // body level with constant arguments
 }
 
 type module struct {
@@ -35,7 +54,6 @@ type module struct {
 	defs               map[string]definition
 	assumes            []*node
 	naturals, integers bool
-	levels             map[string]int
 }
 
 type configuration struct {
@@ -131,6 +149,15 @@ func lex(source string) ([]token, error) {
 			if !closed {
 				return nil, fmt.Errorf("line %d: unclosed string", line)
 			}
+			// strconv.Unquote would turn distinct malformed bytes into U+FFFD.
+			if !utf8.ValidString(source[start:i]) {
+				return nil, fmt.Errorf("line %d: invalid UTF-8 in string", line)
+			}
+		} else if strings.HasPrefix(source[i:], "WF_") {
+			// The subscript starts a new token even without a separator.
+			i += len("WF_")
+		} else if strings.HasPrefix(source[i:], "SF_") {
+			return nil, fmt.Errorf("line %d: unsupported token SF_", line)
 		} else if identStart(c) {
 			i++
 			for i < len(source) && (identStart(source[i]) || source[i] >= '0' && source[i] <= '9') {
@@ -146,13 +173,13 @@ func lex(source string) ([]token, error) {
 			}
 		} else {
 			// These longer TLA+ lexemes must not split into supported tokens.
-			for _, op := range []string{"\\intersect", "\\AA", "\\EE", "--"} {
+			for _, op := range []string{"\\intersect", "\\AA", "\\EE", "--", "<-", "=<", ">>_"} {
 				if strings.HasPrefix(source[i:], op) {
 					return nil, fmt.Errorf("line %d: unsupported token %s", line, op)
 				}
 			}
 			matched := false
-			for _, op := range []string{"<=>", "|->", "----", "====", "\\in", "\\notin", "\\E", "\\A", "/\\", "\\/", "==", "=>", "->", "[]", "<>", "<<", ">>", "<=", ">=", "/=", ".."} {
+			for _, op := range []string{"<=>", "|->", "----", "====", "\\in", "\\notin", "\\E", "\\A", "/\\", "\\/", "==", "=>", "->", "[]", "]_", "<>", "<<", ">>", "<=", ">=", "/=", ".."} {
 				if strings.HasPrefix(source[i:], op) {
 					i += len(op)
 					matched = true
@@ -209,12 +236,12 @@ func (p *parser) name() (string, error) {
 
 func reserved(s string) bool {
 	switch s {
-	case "TRUE", "FALSE", "BOOLEAN", "String", "MODULE", "EXTENDS", "CONSTANT", "CONSTANTS", "VARIABLE", "VARIABLES", "ASSUME", "ASSUMPTION", "AXIOM", "THEOREM", "INSTANCE", "LOCAL", "RECURSIVE", "WITH", "IF", "THEN", "ELSE", "CASE", "OTHER", "LET", "IN", "EXCEPT", "UNCHANGED", "ENABLED", "CHOOSE", "DOMAIN", "SUBSET", "UNION":
+	case "TRUE", "FALSE", "BOOLEAN", "MODULE", "EXTENDS", "CONSTANT", "CONSTANTS", "VARIABLE", "VARIABLES", "ASSUME", "ASSUMPTION", "AXIOM", "THEOREM", "INSTANCE", "LOCAL", "RECURSIVE", "WITH", "IF", "THEN", "ELSE", "CASE", "OTHER", "LET", "IN", "EXCEPT", "UNCHANGED", "ENABLED", "CHOOSE", "DOMAIN", "SUBSET", "UNION":
 		return true
 	case "ACTION", "ACTIONS", "LAMBDA", "STATE", "TEMPORAL", "TEMPORALS", "NEW", "PROPOSITION", "LEMMA", "COROLLARY", "PROOF", "PROVE", "BY", "ONLY", "DEFINE", "DEF", "DEFS", "USE", "HIDE", "HAVE", "OBVIOUS", "OMITTED", "TAKE", "QED", "PICK", "WITNESS", "SUFFICES":
 		return true
 	}
-	return strings.HasPrefix(s, "WF_") || strings.HasPrefix(s, "SF_")
+	return s == "WF_"
 }
 func (p *parser) names() ([]string, error) {
 	var names []string
@@ -283,13 +310,24 @@ func (p *parser) expr(parent string) (*node, error) {
 	switch t.text {
 	case "<end>":
 		return nil, p.errorf("expected expression")
-	case "(":
+	case "(", "WF_":
+		n.op, n.text = "group", ""
+		if t.text == "WF_" {
+			n.op = t.text
+			n.text, err = p.name()
+			if err != nil {
+				return nil, err
+			}
+			if err = p.expect("("); err != nil {
+				return nil, err
+			}
+		}
 		var inner *node
 		inner, err = p.expr("")
 		if err == nil {
 			err = p.expect(")")
 		}
-		n = &node{op: "group", args: []*node{inner}, line: t.line}
+		n.args = []*node{inner}
 	case "~", "-", "[]", "<>", "UNCHANGED":
 		var inner *node
 		prefix := t.text
@@ -577,17 +615,14 @@ func (p *parser) bracket(line int) (*node, error) {
 			}
 		}
 	}
-	if e = p.expect("]"); e != nil {
+	if e = p.expect("]_"); e != nil {
 		return nil, e
 	}
 	sub, e := p.name()
 	if e != nil {
 		return nil, e
 	}
-	if !strings.HasPrefix(sub, "_") || len(sub) == 1 {
-		return nil, p.errorf("expected full-variable action subscript")
-	}
-	return &node{op: "actionbox", text: sub[1:], args: []*node{base}, line: line}, nil
+	return &node{op: "actionbox", text: sub, args: []*node{base}, line: line}, nil
 }
 
 func parseModule(source string) (*module, error) {
@@ -656,7 +691,7 @@ func parseModule(source string) (*module, error) {
 			if err := m.bindings(a, map[string]bool{}); err != nil {
 				return nil, err
 			}
-			l, err := m.level(a, nil, nil)
+			l, err := m.level(a, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -701,14 +736,17 @@ func parseModule(source string) (*module, error) {
 			if err := m.bindings(d.body, params); err != nil {
 				return nil, err
 			}
-			m.defs[name] = d
+			// Only earlier definitions are visible while checking the body.
+			// This excludes recursion even in unused definitions.
 			bound := map[string]int{}
 			for _, param := range d.params {
-				bound[param] = 1
+				bound[param] = 0
 			}
-			if _, err := m.level(d.body, bound, []string{name}); err != nil {
+			d.baseLevel, err = m.level(d.body, bound)
+			if err != nil {
 				return nil, err
 			}
+			m.defs[name] = d
 		}
 	}
 	if e = p.expect("===="); e != nil {
@@ -719,7 +757,7 @@ func parseModule(source string) (*module, error) {
 	}
 	seen := map[string]bool{}
 	for _, name := range append(append([]string{}, m.constants...), m.variables...) {
-		if name == "Nat" || name == "Int" {
+		if standardName(name) {
 			return nil, fmt.Errorf("reserved standard name %s", name)
 		}
 		if seen[name] {
@@ -731,22 +769,12 @@ func parseModule(source string) (*module, error) {
 		}
 	}
 	for name := range m.defs {
-		if name == "Nat" || name == "Int" {
+		if standardName(name) {
 			return nil, fmt.Errorf("reserved standard name %s", name)
 		}
 	}
 	if len(m.variables) == 0 {
 		return nil, fmt.Errorf("at least one state variable is required")
-	}
-	for _, d := range m.defs {
-		if err := syntaxBound(d.body); err != nil {
-			return nil, err
-		}
-	}
-	for _, a := range m.assumes {
-		if err := syntaxBound(a); err != nil {
-			return nil, err
-		}
 	}
 	return m, nil
 }
@@ -763,13 +791,28 @@ func syntaxBound(n *node) error {
 		if i.depth > 256 {
 			return fmt.Errorf("syntax nesting bound 256 exceeded")
 		}
-		if i.node.op == "record" || i.node.op == "recordset" {
+		switch i.node.op {
+		case "record", "recordset":
 			seen := map[string]bool{}
 			for _, name := range i.node.names {
 				if seen[name] {
 					return fmt.Errorf("duplicate record field %s", name)
 				}
 				seen[name] = true
+			}
+		case "except":
+			if len(i.node.names) < 2 {
+				break
+			}
+			// A dot sorts before every identifier character, so a parent
+			// precedes its first descendant. Keep replacements in source order.
+			paths := slices.Clone(i.node.names)
+			slices.Sort(paths)
+			for j := 1; j < len(paths); j++ {
+				rest, ok := strings.CutPrefix(paths[j], paths[j-1])
+				if ok && (rest == "" || rest[0] == '.') {
+					return fmt.Errorf("line %d: overlapping EXCEPT paths !.%s and !.%s", i.node.line, paths[j-1], paths[j])
+				}
 			}
 		}
 		for _, a := range i.node.args {
@@ -779,9 +822,14 @@ func syntaxBound(n *node) error {
 	return nil
 }
 
+// All TLC directives delimit configuration lists, including unsupported ones.
+// A module can still define an operator such as CONSTRAINT.
 func configKeyword(s string) bool {
 	switch s {
-	case "CONSTANT", "CONSTANTS", "SPECIFICATION", "INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES":
+	case "CONSTANT", "CONSTANTS", "SPECIFICATION", "INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES",
+		"CONSTRAINT", "CONSTRAINTS", "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS",
+		"INIT", "NEXT", "VIEW", "SYMMETRY", "ALIAS", "POSTCONDITION", "POSTCONDITIONS",
+		"CHECK_DEADLOCK", "_PERIODIC", "_RL_REWARD", "_POSSIBLE":
 		return true
 	}
 	return false
@@ -795,11 +843,14 @@ func parseConfig(source string) (*configuration, error) {
 	p := parser{tokens: tokens}
 	c := &configuration{constants: map[string]*node{}}
 	for p.peek() != "<end>" {
-		kind := p.take().text
-		switch kind {
+		directive := p.take()
+		switch directive.text {
 		case "SPECIFICATION":
 			if c.spec != "" {
 				return nil, p.errorf("duplicate specification")
+			}
+			if configKeyword(p.peek()) {
+				return nil, p.errorf("expected specification name, found %q", p.peek())
 			}
 			c.spec, e = p.name()
 			if e != nil {
@@ -825,7 +876,7 @@ func parseConfig(source string) (*configuration, error) {
 				c.constants[name] = a
 			}
 			if p.pos == start {
-				return nil, p.errorf("empty %s list", kind)
+				return nil, p.errorf("empty %s list", directive.text)
 			}
 		case "INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES":
 			start := p.pos
@@ -834,17 +885,17 @@ func parseConfig(source string) (*configuration, error) {
 				if err != nil {
 					return nil, err
 				}
-				if strings.HasPrefix(kind, "INVARIANT") {
+				if strings.HasPrefix(directive.text, "INVARIANT") {
 					c.invariants = append(c.invariants, name)
 				} else {
 					c.properties = append(c.properties, name)
 				}
 			}
 			if p.pos == start {
-				return nil, p.errorf("empty %s list", kind)
+				return nil, p.errorf("empty %s list", directive.text)
 			}
 		default:
-			return nil, p.errorf("unsupported configuration directive %s", kind)
+			return nil, fmt.Errorf("line %d: unsupported configuration directive %s", directive.line, directive.text)
 		}
 	}
 	if c.spec == "" || len(c.invariants)+len(c.properties) == 0 {

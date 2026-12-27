@@ -13,6 +13,34 @@ import (
 	"testing"
 )
 
+func TestStringEncoding(t *testing.T) {
+	const source = `CONSTANT C
+Init == x = C
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_vars
+P == x = "%s\n"`
+	const config = `CONSTANT C = "%s\n"
+SPECIFICATION Spec
+INVARIANT P`
+	// A literal U+FFFD is valid. Invalid bytes must never decode to it.
+	module := scalar(fmt.Sprintf(source, "\uFFFD"))
+	cfg := fmt.Sprintf(config, "\uFFFD")
+	if r := model(t, module, cfg); r.Status != "ok" {
+		t.Fatalf("valid replacement character: %+v", r)
+	}
+	for _, tc := range []struct{ name, module, cfg string }{
+		{"module", scalar(fmt.Sprintf(source, "\x80")), cfg},
+		{"configuration", module, fmt.Sprintf(config, "\xff")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := requireRejected(t, tc.module, tc.cfg)
+			if r.Complete || !strings.Contains(r.Error, "UTF-8") {
+				t.Fatalf("expected invalid UTF-8 before exploration: %+v", r)
+			}
+		})
+	}
+}
+
 func TestSourceLineEndings(t *testing.T) {
 	const body = "Init == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_vars\n"
 	for _, tc := range []struct{ name, ending string }{
